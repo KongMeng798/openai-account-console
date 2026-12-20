@@ -11,6 +11,17 @@ import {
   TlsFingerprintTransport,
 } from "../src/tls-transport.mjs";
 
+// A human verification response must not produce a second login request.
+const manualCheck = new TlsFingerprintTransport({ cloudflareSolver: false, sameProxyRiskRetries: 0 });
+let checkRequests = 0;
+manualCheck.configure = async () => {};
+manualCheck.send = async () => {
+  checkRequests++;
+  return { status: 403, headers: [["cf-mitigated", "challenge"]], body: "" };
+};
+await assert.rejects(manualCheck.request("GET", "https://test.invalid/"), /security-check-required/);
+assert.equal(checkRequests, 1, "要求人工校验后不得重放请求");
+
 const server = http.createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;

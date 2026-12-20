@@ -165,6 +165,7 @@ export class TlsFingerprintTransport {
           console.log(`[proxy] 代理检测失败：${lastError.message}`);
         }
       } catch (error) {
+        if (String(error.message).includes("[security-check-required]")) throw error;
         lastError = error;
         if (canRotate) {
           console.log(`[proxy] 本次代理连接失败：${redactProxyError(error.message)}，等待更换会话`);
@@ -217,6 +218,9 @@ export class TlsFingerprintTransport {
         throw error;
       }
       const riskControl = isRiskControlResult(result);
+      if (riskControl && !this.cloudflareSolver && this.sameProxyRiskRetries === 0) {
+        throw new Error("PROXY_RISK_CONTROL: [security-check-required] 需要人工安全校验");
+      }
       if (
         riskControl
         && this.cloudflareSolver

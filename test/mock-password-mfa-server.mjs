@@ -47,7 +47,7 @@ const server = http.createServer(async (req, res) => {
     chatgptWorkspaceSelected = false;
     chatgptLoginComplete = false;
     selectedEmail = url.searchParams.get("login_hint") || selectedEmail;
-    const passwordMode = selectedEmail !== "email-mfa@example.com";
+    const passwordMode = !["email-mfa@example.com", "email-defaulted-password@example.com"].includes(selectedEmail);
     return sendJson(res, 200, { url: `${base}/api/accounts/authorize?mode=${passwordMode ? "password" : "email"}` });
   }
   if (req.method === "GET" && url.pathname === "/api/accounts/authorize") {

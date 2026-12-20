@@ -17,6 +17,7 @@ const DEFAULT_CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback";
 const DEFAULT_OUT = "tmp/chatgpt-protocol-session.json";
 const DEFAULT_SUB2API_OUT = "tmp/sub2api-import-oauth.json";
 const DEFAULT_TOTP_RESULT = "tmp/chatgpt-totp-setup.json";
+const DEFAULT_TOTP_ROTATE_RESULT = "tmp/chatgpt-totp-rotate.json";
 const DEFAULT_PASSWORD_ADD_RESULT = "tmp/chatgpt-password-add-result.json";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const PROFILE_MIN_AGE = 20;
@@ -300,7 +301,8 @@ async function run() {
       || "chrome146",
     verbose: Boolean(args.verbose),
     maxProxySessionAttempts: process.env.CHATGPT_PROXY_MAX_ATTEMPTS || 10,
-    sameProxyRiskRetryDelayMs: process.env.CHATGPT_SAME_PROXY_RISK_RETRY_DELAY_MS,
+    cloudflareSolver: false,
+    sameProxyRiskRetries: 0,
   });
   try {
     if (args.refreshSub2api) {
@@ -406,6 +408,34 @@ async function run() {
           await saveCheckpoint("email_verified", {});
           console.log("[checkpoint] Updated verified login state after adding the password.");
         }
+      } finally {
+        rl.close();
+      }
+      return;
+    }
+    if (args.rotateTotp) {
+      const resultPath = path.resolve(args.totpResult || DEFAULT_TOTP_ROTATE_RESULT);
+      const rl = readline.createInterface({ input, output });
+      try {
+        const email = args.email || (await ask(rl, "Email: "));
+        if (!email) throw new Error("Email is required");
+        const client = new ProtocolClient({ verbose: args.verbose, transport });
+        console.log("[1/4] Sign in fresh before rotating existing 2FA");
+        const web = await loginChatgptWeb(client, {
+          chatgptBase,
+          authBase,
+          email,
+          rl,
+          password: process.env.CHATGPT_LOGIN_PASSWORD || "",
+          totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+        });
+        await rotateChatgptTotp(client, {
+          chatgptBase,
+          email,
+          deviceId: web.deviceId,
+          oldSecret: process.env.CHATGPT_TOTP_SECRET || "",
+          resultPath,
+        });
       } finally {
         rl.close();
       }
@@ -933,6 +963,219 @@ async function setupChatgptTotp(client, { chatgptBase, email, rl, deviceId, resu
   console.log("[ok] 2FA setup activated");
 }
 
+async function rotateChatgptTotp(client, { chatgptBase, email, deviceId, oldSecret, resultPath }) {
+  const normalizedOld = normalizeEnrolledTotpSecret(oldSecret);
+  console.log("[2/4] Read current 2FA factor status");
+  const secPage = await client.follow(`${chatgptBase}/settings/security`, {
+    referer: `${chatgptBase}/`,
+  });
+  const accessToken = extractChatgptAccessToken(secPage.last?.text || "");
+  if (!accessToken) {
+    throw new Error("TOTP_ACCESS_TOKEN_MISSING: Could not read the current ChatGPT access token");
+  }
+
+  const infoUrl = `${chatgptBase}/backend-api/accounts/mfa_info`;
+  const { data: beforeInfo } = await client.getJson("GET", infoUrl, {
+    headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
+    referer: `${chatgptBase}/`,
+  });
+  const oldFactorId = beforeInfo?.native_default_factor_id || beforeInfo?.factors?.totp?.[0]?.id || "";
+  if (!hasEnabledTotp(beforeInfo) || !oldFactorId) {
+    await writePrivateJson(resultPath, {
+      version: 1,
+      mode: "rotate",
+      not_enabled: true,
+      email,
+      checked_at: new Date().toISOString(),
+    });
+    console.log("[2fa-rotate-not-enabled] This account does not have an active TOTP factor to rotate.");
+    return;
+  }
+
+  const claims = decodeJwtPayloadQuiet(accessToken);
+  const pwdAuthMs = typeof claims.pwd_auth_time === "number"
+    ? (claims.pwd_auth_time < 1e12 ? claims.pwd_auth_time * 1000 : claims.pwd_auth_time)
+    : 0;
+  if (pwdAuthMs && Date.now() - pwdAuthMs > 240_000) {
+    console.log("[2fa-rotate-reauth-required] Recent password login window expired; stop without guessing.");
+    throw new Error("TOTP_ROTATE_REAUTH_REQUIRED: Recent authentication is required before disabling 2FA");
+  }
+
+  console.log("[3/4] Disable existing TOTP factor");
+  await writePrivateJson(resultPath, {
+    version: 1,
+    mode: "rotate",
+    email,
+    disable_attempted: true,
+    old_binding_invalidated: false,
+    activation_succeeded: false,
+    official_confirmed: false,
+    updated_at: new Date().toISOString(),
+  });
+  try {
+    await client.getJson(
+      "POST",
+      `${chatgptBase}/backend-api/accounts/mfa/user/disable_in_house`,
+      {
+        headers: chatgptMfaHeaders({
+          chatgptBase,
+          accessToken,
+          deviceId,
+        }, "/backend-api/accounts/mfa/user/disable_in_house"),
+        origin: chatgptBase,
+        referer: `${chatgptBase}/`,
+        json: { factor_id: oldFactorId },
+      },
+    );
+  } catch (error) {
+    const msg = String(error?.message || "");
+    if (/HTTP 401|recent_auth_required|reauth_required/i.test(msg)) {
+      console.log("[2fa-rotate-reauth-required] Official side requires fresh owner re-authentication.");
+      throw new Error("TOTP_ROTATE_REAUTH_REQUIRED: Official side requires fresh owner re-authentication");
+    }
+    throw error;
+  }
+
+  let oldBindingInvalidated = false;
+  try {
+    const { data: midInfo } = await client.getJson("GET", infoUrl, {
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
+      referer: `${chatgptBase}/`,
+    });
+    oldBindingInvalidated = !(midInfo?.factors?.totp || []).some((factor) => factor?.id === oldFactorId);
+  } catch {
+    oldBindingInvalidated = false;
+  }
+  await writePrivateJson(resultPath, {
+    version: 1,
+    mode: "rotate",
+    email,
+    disable_attempted: true,
+    old_binding_invalidated: oldBindingInvalidated,
+    activation_succeeded: false,
+    official_confirmed: false,
+    updated_at: new Date().toISOString(),
+  });
+  if (oldBindingInvalidated) {
+    console.log("[2fa-rotate-old-disabled] Existing TOTP factor removed and verified absent.");
+  } else {
+    console.log("[warn] Disable returned OK, but mid-step status check did not yet confirm old factor removal.");
+  }
+
+  console.log("[4/4] Enroll and activate new TOTP factor");
+  const { data: enrollment } = await client.getJson(
+    "POST",
+    `${chatgptBase}/backend-api/accounts/mfa/enroll`,
+    {
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa/enroll"),
+      origin: chatgptBase,
+      referer: `${chatgptBase}/`,
+      json: { factor_type: "totp" },
+    },
+  );
+  const secret = normalizeEnrolledTotpSecret(enrollment?.secret);
+  const sessionId = typeof enrollment?.session_id === "string" ? enrollment.session_id : "";
+  if (!secret || !sessionId || (normalizedOld && secret === normalizedOld)) {
+    throw new Error("TOTP_ROTATE_ENROLL_INVALID: Enrollment did not return a valid new secret and session ID");
+  }
+  const otpauthUri = buildTotpUri(email, secret);
+  await writePrivateJson(resultPath, {
+    version: 1,
+    mode: "rotate",
+    email,
+    disable_attempted: true,
+    old_binding_invalidated: oldBindingInvalidated,
+    activation_succeeded: false,
+    official_confirmed: false,
+    secret,
+    otpauth_uri: otpauthUri,
+    updated_at: new Date().toISOString(),
+  });
+  console.log("[2fa-rotate-enrolled] New 2FA key created; activating automatically.");
+
+  let activation = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const msInWindow = Date.now() % 30_000;
+    const msLeft = 30_000 - msInWindow;
+    if (attempt === 0 && msLeft < 3_000) {
+      await new Promise((resolve) => setTimeout(resolve, msLeft + 250));
+    } else if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, msLeft + 250));
+    }
+    const code = generateTotp(secret);
+    try {
+      const response = await client.getJson(
+        "POST",
+        `${chatgptBase}/backend-api/accounts/mfa/user/activate_enrollment`,
+        {
+          headers: chatgptMfaHeaders({
+            chatgptBase,
+            accessToken,
+            deviceId,
+          }, "/backend-api/accounts/mfa/user/activate_enrollment"),
+          origin: chatgptBase,
+          referer: `${chatgptBase}/`,
+          json: { code, factor_type: "totp", session_id: sessionId },
+        },
+      );
+      activation = response.data;
+      if (activation?.success === true) break;
+    } catch (error) {
+      if (attempt === 0 && /activate_enrollment failed with HTTP 400/i.test(String(error?.message || ""))) {
+        console.log("[warn] New 2FA activation code rejected near window boundary; retrying next code once.");
+        continue;
+      }
+      throw error;
+    }
+  }
+  if (activation?.success !== true) {
+    throw new Error("TOTP_ROTATE_ACTIVATE_FAILED: New 2FA activation did not succeed");
+  }
+
+  let finalOldGone = oldBindingInvalidated;
+  let newMethodVerified = false;
+  try {
+    const { data: afterInfo } = await client.getJson("GET", infoUrl, {
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
+      referer: `${chatgptBase}/`,
+    });
+    const afterTotp = Array.isArray(afterInfo?.factors?.totp) ? afterInfo.factors.totp : [];
+    const newFactorId = afterInfo?.native_default_factor_id || afterTotp[0]?.id || "";
+    finalOldGone = !afterTotp.some((factor) => factor?.id === oldFactorId);
+    newMethodVerified = Boolean(afterInfo?.mfa_enabled_v2 && newFactorId && newFactorId !== oldFactorId);
+  } catch {
+    newMethodVerified = false;
+  }
+
+  await writePrivateJson(resultPath, {
+    version: 1,
+    mode: "rotate",
+    email,
+    disable_attempted: true,
+    old_binding_invalidated: finalOldGone,
+    new_method_verified: newMethodVerified,
+    activation_succeeded: true,
+    official_confirmed: true,
+    activated_at: new Date().toISOString(),
+    secret,
+    otpauth_uri: otpauthUri,
+  });
+  console.log("[2fa-rotate-activated] New 2FA factor activated.");
+  if (finalOldGone && newMethodVerified) {
+    console.log("[2fa-rotate-verified] Old factor removed and new factor confirmed active.");
+  } else {
+    console.log("[warn] New 2FA activated, but follow-up status check did not confirm every item.");
+  }
+}
+
+function decodeJwtPayloadQuiet(jwt) {
+  try {
+    return decodeJwtPayload(jwt);
+  } catch {
+    return {};
+  }
+}
+
 function chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, targetPath) {
   return {
     authorization: `Bearer ${accessToken}`,
@@ -1032,7 +1275,17 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
 
   let authenticated;
   let loginMethod;
-  if (isPasswordLoginPage(authPage.finalUrl)) {
+  let activeAuthUrl = authPage.finalUrl;
+  if (isEmailVerificationPage(activeAuthUrl) && password) {
+    console.log("[info] Email verification defaulted; switching to password login page.");
+    const passwordPage = await client.follow(`${authBase}/log-in/password`, { referer: activeAuthUrl });
+    if (isPasswordLoginPage(passwordPage.finalUrl)) {
+      activeAuthUrl = passwordPage.finalUrl;
+    } else {
+      console.log(`[info] Password login switch landed on ${safeUrl(passwordPage.finalUrl)}; continuing with email verification.`);
+    }
+  }
+  if (isPasswordLoginPage(activeAuthUrl)) {
     loginMethod = "password";
     console.log("[3/5] Password login page reached.");
     authenticated = await verifyPassword(client, {
@@ -1040,9 +1293,9 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
       rl,
       deviceId,
       password,
-      referer: authPage.finalUrl,
+      referer: activeAuthUrl,
     });
-  } else if (isEmailVerificationPage(authPage.finalUrl)) {
+  } else if (isEmailVerificationPage(activeAuthUrl)) {
     loginMethod = "email_otp";
     console.log(`[email-otp-requested-at] ${authRequestStartedAt}`);
     console.log("[3/5] Email OTP page reached. Enter code, or type r to resend.");
@@ -1050,16 +1303,16 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
       authBase,
       rl,
       deviceId,
-      referer: authPage.finalUrl,
+      referer: activeAuthUrl,
     });
-  } else if (isCompletedChatgptLoginPage(authPage.finalUrl, chatgptBase, client)) {
+  } else if (isCompletedChatgptLoginPage(activeAuthUrl, chatgptBase, client)) {
     loginMethod = "existing_session";
-    authenticated = { continue_url: authPage.finalUrl };
+    authenticated = { continue_url: activeAuthUrl };
     console.log("[3/5] Existing ChatGPT web session accepted.");
   } else {
-    let pathname = authPage.finalUrl;
+    let pathname = activeAuthUrl;
     try {
-      pathname = new URL(authPage.finalUrl).pathname;
+      pathname = new URL(activeAuthUrl).pathname;
     } catch {}
     throw new Error(`UNEXPECTED_LOGIN_PAGE: Expected password or email verification, received ${pathname}`);
   }
@@ -2040,7 +2293,12 @@ function unexpectedSessionSelectionError(payload) {
 function assertOk(result, label) {
   const { res, text } = result;
   if (res.status >= 200 && res.status < 300) return;
-  const body = text.replace(/\s+/g, " ").slice(0, 220);
+  const body = String(text || "")
+    .replace(/otpauth:\/\/\S+/gi, "<redacted>")
+    .replace(/("(?:secret|otpauth_uri|access_token|refresh_token|id_token|password|totp_secret|session_id)"\s*:\s*")[^"]*"/gi, '$1<redacted>"')
+    .replace(/\b[A-Z2-7]{16,128}\b/gi, "<redacted>")
+    .replace(/\s+/g, " ")
+    .slice(0, 220);
   throw new Error(`${label} failed with HTTP ${res.status}: ${body}`);
 }
 
@@ -2220,6 +2478,7 @@ function parseArgs(argv) {
     else if (item === "--debug-auth") args.debugAuth = true;
     else if (item === "--web-only") args.webOnly = true;
     else if (item === "--setup-totp") args.setupTotp = true;
+    else if (item === "--rotate-totp") args.rotateTotp = true;
     else if (item === "--add-password") args.addPassword = true;
     else if (item.startsWith("--password-add-result=")) args.passwordAddResult = item.slice("--password-add-result=".length);
     else if (item === "--password-add-result") args.passwordAddResult = argv[++i];
@@ -2362,7 +2621,8 @@ Options:
   --phone <phone>                 Phone number in E.164 format. If omitted, prompt when needed.
   --web-only                      Only complete ChatGPT web login, skip Codex OAuth.
   --setup-totp                    Sign in and set up TOTP 2FA; skip Codex OAuth.
-  --totp-result <file>            Private 2FA setup result. Default: ${DEFAULT_TOTP_RESULT}
+  --rotate-totp                   Sign in fresh, disable old TOTP, enroll and verify a new TOTP 2FA.
+  --totp-result <file>            Private 2FA setup/rotate result. Default: ${DEFAULT_TOTP_RESULT}
   --add-password                  Sign in and add a password to a passwordless account.
   --password-add-result <file>    Private add-password result. Default: ${DEFAULT_PASSWORD_ADD_RESULT}
   --out <file>                    Output JSON path. Default: ${DEFAULT_OUT}

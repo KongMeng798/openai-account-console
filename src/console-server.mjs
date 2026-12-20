@@ -10,13 +10,30 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { createServer as createViteServer } from "vite";
 import { createCredentialStore } from "./credential-store.mjs";
+import { auditLog, observeMagpie, pendingImport, recordEvent, recordFailure } from "./job-audit.mjs";
+import { localPlan, magpieStatus, planFromExport, sendToMagpie } from "./magpie.mjs";
 import {
   fetchMailboxOtpCandidates,
   filterMailboxOtpCandidatesByRequestTime,
   validateMailApiUrl,
 } from "./mail-otp.mjs";
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
-import { DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
+import { proxySupportsSessionRotation } from "./tls-transport.mjs";
+import {
+  ACTIVE_ROTATION_PHASES,
+  CANCELABLE_ROTATION_PHASES,
+  DUPLICATE_BLOCKED_PHASES,
+  appendRotationEvent,
+  buildPublicRotation,
+  createInitialRotationState,
+  isOldSecretBlocked,
+  isRotationComplete,
+  matchesSecretFingerprint,
+  normalizeBase32Secret,
+  restoreRotationFromDisk,
+  rotationBlockMessage,
+  serializeRotationForDisk,
+} from "./totp-rotation.mjs";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4399;
@@ -32,6 +49,7 @@ const MAX_LOG_CHARS = 80_000;
 const JOB_META_FILENAME = "job-meta.json";
 const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
 const TOTP_SETUP_RESULT_FILENAME = "totp-setup-result.json";
+const TOTP_ROTATE_RESULT_FILENAME = "totp-rotate-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
@@ -68,6 +86,7 @@ const consoleToken = crypto.randomBytes(24).toString("base64url");
 const jobs = new Map();
 const customSmsPoolPositions = new Map();
 const emailJobLocks = new Map();
+const pendingLocalRotationSecrets = new Map();
 let outputSyncPromise = null;
 let lastOutputSyncAt = 0;
 let shuttingDown = false;
@@ -80,10 +99,6 @@ let mailRequestConfig = { method: "GET", url: null, headers: {} };
 const sub2ApiRequestControllers = new Set();
 const sub2ApiRequestPromises = new Set();
 const sub2ApiAutoRepairPromises = new Set();
-const directTlsProfileProbe = new DirectTlsProfileProbe({
-  explicitProfile: process.env.TOSUB2_TLS_PROFILE,
-  validationUrl: `${String(process.env.CHATGPT_BASE || "https://chatgpt.com").replace(/\/$/, "")}/`,
-});
 const sub2ApiMonitorState = {
   running: false,
   lastCheckAt: null,
@@ -105,6 +120,9 @@ const portIndex = process.argv.indexOf("--port");
 const requestedPort = Number(
   portArg?.slice("--port=".length) || (portIndex >= 0 ? process.argv[portIndex + 1] : "") || DEFAULT_PORT,
 );
+const magpieLocal = ["127.0.0.1", "localhost", "::1"].includes(requestedHost);
+let magpieImporting = false;
+let magpieReading = null;
 const hmrPort = requestedPort <= 45_535 ? requestedPort + 20_000 : requestedPort - 20_000;
 
 if (!requestedHost || requestedHost.startsWith("--")) {
@@ -210,10 +228,12 @@ async function handleApi(req, res, requestUrl) {
         queue: true,
         sourceExport: true,
         cancelAll: true,
+        magpie: magpieLocal,
         sub2apiUpload: true,
         sub2apiMonitor: true,
         tlsFingerprint: true,
         totpSetup: true,
+        totpRotation: true,
         passwordAdd: true,
         forceRelogin: true,
       },
@@ -235,7 +255,12 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/query") {
     const body = await readJson(req);
     const requestedPage = Math.max(1, Number.parseInt(body.page || "1", 10) || 1);
-    await sendJobsPage(res, requestedPage, normalizeEmailFilter(body.emails));
+    const group = body.group === undefined ? null : normalizeGroupFilter(body.group);
+    const blockedOnly = body.blockedOnly === true;
+    const pendingOnly = body.pendingOnly === true;
+    const excludeFree = body.excludeFree === true;
+    const emails = (group || blockedOnly || pendingOnly || excludeFree) && body.emails === undefined ? null : normalizeEmailFilter(body.emails);
+    await sendJobsPage(res, requestedPage, emails, group, { blockedOnly, pendingOnly, excludeFree });
     return;
   }
 
@@ -317,36 +342,21 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
-  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/reauthorize-batch") {
+  if (req.method === "POST" && ["/api/jobs/reauthorize-batch", "/api/jobs/relogin-batch"].includes(requestUrl.pathname)) {
     const body = await readJson(req);
-    const selected = resolveSelectedJobs(body.ids);
-    const unsupported = selected.find(
-      (job) => !["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
-    );
-    if (unsupported) throw httpError(409, `${unsupported.email} 当前仍在进行中，不能重新授权`);
-    await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
-      if (job.status === "completed") await regenerateJob(job, body);
-      else await retryJob(job, body);
-    })));
-    sendJson(res, 200, { jobs: selected.map(publicJob), started: selected.length });
-    return;
-  }
-
-  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/relogin-batch") {
-    const body = await readJson(req);
+    const force = requestUrl.pathname === "/api/jobs/relogin-batch";
     const selected = resolveSelectedJobs(body.ids);
     const started = await Promise.all(selected.map((job) => withEmailJobLock(job.email, async () => {
-      if (!canForceRelogin(job)) return null;
-      await forceReloginJob(job, body);
+      if (!canForceRelogin(job) || job.securityCheckRequired) return null;
+      if (force) await forceReloginJob(job, body);
+      else if (job.status === "completed" && job.resultSaved) await regenerateJob(job, body);
+      else if (job.status !== "completed") await retryJob(job, body);
+      else return null;
       return job;
     })));
     const eligible = started.filter(Boolean);
-    if (!eligible.length) throw httpError(409, "选中的账号当前都不能重新登录");
-    sendJson(res, 200, {
-      jobs: eligible.map(publicJob),
-      started: eligible.length,
-      skipped: selected.length - eligible.length,
-    });
+    if (!eligible.length) throw httpError(409, "选中的账号当前都不能重新登录或授权");
+    sendJson(res, 200, { jobs: eligible.map(publicJob), started: eligible.length, skipped: selected.length - eligible.length });
     return;
   }
 
@@ -389,6 +399,36 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/cancel-all") {
     const canceled = await cancelAllJobs();
     sendJson(res, 200, { canceled });
+    return;
+  }
+
+  if (magpieLocal && req.method === "POST" && requestUrl.pathname === "/api/magpie/status") {
+    try {
+      magpieReading ??= readMagpieStatus().finally(() => { magpieReading = null; });
+      sendJson(res, 200, await magpieReading);
+    } catch {
+      throw httpError(502, "无法读取本机 Magpie，请确认命令行可用后重新同步");
+    }
+    return;
+  }
+
+  if (magpieLocal && req.method === "POST" && requestUrl.pathname === "/api/magpie/import") {
+    const body = await readJson(req);
+    const selected = resolveSelectedJobs(body.ids);
+    if (body.confirmTransfer !== true) throw httpError(400, "请确认将授权交给 Magpie 续期");
+    if (magpieImporting) throw httpError(409, "正在导入 Magpie，请勿重复提交");
+    magpieImporting = true;
+    try {
+      const result = await sendToMagpie(selected, withEmailJobLock, undefined, async (job, verified) => {
+        recordEvent(job, verified ? "imported" : "unverified");
+        await saveJobMetadata(job);
+      });
+      sendJson(res, 200, result);
+    } catch {
+      throw httpError(502, "无法核实 Magpie 导入结果，请先同步状态再操作");
+    } finally {
+      magpieImporting = false;
+    }
     return;
   }
 
@@ -444,6 +484,7 @@ async function handleApi(req, res, requestUrl) {
     const downloadable = selected.filter((job) => job.resultSaved);
     if (downloadable.length === 0) throw httpError(409, "选中的任务里没有已完成的导入文件");
     const payload = await buildSub2ApiUploadPayload(downloadable);
+    const proxyId = await resolveSub2ApiUploadProxyId(config);
     const idempotencyKey = `tosub2-upload-${crypto.randomUUID()}`;
 
     const accounts = payload.accounts.map((account) => {
@@ -463,7 +504,7 @@ async function handleApi(req, res, requestUrl) {
         status: "active",
         schedulable: true,
         group_ids: config.groupIds.length ? config.groupIds : (account.group_ids || []),
-        ...(config.proxyId ? { proxy_id: config.proxyId } : {}),
+        ...(proxyId ? { proxy_id: proxyId } : {}),
         ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
         ...(config.loadFactor !== null ? { load_factor: config.loadFactor } : {}),
         ...(config.priority !== null ? { priority: config.priority } : {}),
@@ -480,6 +521,7 @@ async function handleApi(req, res, requestUrl) {
       uploaded: downloadable.length,
       skipped: selected.length - downloadable.length,
       groupIds: config.groupIds,
+      proxyId,
       result,
     });
     return;
@@ -531,6 +573,39 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
+  const rotateMatch = /^\/api\/jobs\/([a-f0-9-]+)\/rotate-2fa(?:\/(start|cancel|pause|resume|complete))?$/.exec(requestUrl.pathname);
+  if (rotateMatch) {
+    const rotateJob = jobs.get(rotateMatch[1]);
+    if (!rotateJob) {
+      sendJson(res, 404, { error: "Login flow not found" });
+      return;
+    }
+    const rotateAction = rotateMatch[2] || "";
+    if (req.method === "GET" && !rotateAction) {
+      sendJson(res, 200, { job: publicJob(rotateJob), rotation: publicJobTotpRotation(rotateJob) });
+      return;
+    }
+    if (req.method === "POST" && rotateAction) {
+      const body = await readJson(req);
+      const result = await withEmailJobLock(rotateJob.email, async () => {
+        if (rotateAction === "start") return handleRotateTotpStart(rotateJob, body);
+        if (rotateAction === "cancel") return handleRotateTotpCancel(rotateJob, body);
+        if (rotateAction === "pause") return handleRotateTotpPause(rotateJob, body);
+        if (rotateAction === "resume") return handleRotateTotpResume(rotateJob, body);
+        if (rotateAction === "complete") return handleRotateTotpComplete(rotateJob, body);
+        throw httpError(405, "Method not allowed");
+      });
+      sendJson(res, result.status || 200, {
+        ...result.payload,
+        job: publicJob(rotateJob),
+        rotation: publicJobTotpRotation(rotateJob),
+      });
+      return;
+    }
+    sendJson(res, 405, { error: "Method not allowed" });
+    return;
+  }
+
   const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|sms-number|luban-number))?$/.exec(requestUrl.pathname);
   if (!match) {
     sendJson(res, 404, { error: "Not found" });
@@ -545,7 +620,7 @@ async function handleApi(req, res, requestUrl) {
 
   const action = match[2];
   if (req.method === "GET" && action === "logs") {
-    sendJson(res, 200, { id: job.id, logs: job.logs });
+    sendJson(res, 200, { id: job.id, logs: auditLog(job) + (job.logs || "") });
     return;
   }
   if (req.method === "GET" && action === "download") {
@@ -607,13 +682,31 @@ async function handleApi(req, res, requestUrl) {
   sendJson(res, 405, { error: "Method not allowed" });
 }
 
-async function sendJobsPage(res, requestedPage, emailFilter = null) {
+async function readMagpieStatus() {
+  const startedAt = Date.now();
+  const local = new Map(listUniqueJobs().map((job) => [job.email.toLowerCase(), job]));
+  const result = await magpieStatus([...local.values()]);
+  await Promise.all(result.rows.map(async (row) => {
+    const job = local.get(row.email);
+    if (!job || row.multiple || job.deleted) return;
+    if (observeMagpie(job, row, startedAt)) await saveJobMetadata(job);
+    row.jobId = job.id;
+  }));
+  return result;
+}
+
+async function sendJobsPage(res, requestedPage, emailFilter = null, group = null, { blockedOnly, pendingOnly, excludeFree } = {}) {
   await syncCompletedOutputs();
   const allJobs = listUniqueJobs();
-  const emailSet = emailFilter?.length ? new Set(emailFilter) : null;
-  const visibleJobs = emailSet
-    ? allJobs.filter((job) => emailSet.has(job.email.toLowerCase()))
-    : allJobs;
+  const emailSet = emailFilter ? new Set(emailFilter) : null;
+  const visibleJobs = allJobs.filter((job) => {
+    if (blockedOnly && !job.autoRepairBlocked) return false;
+    if (pendingOnly && !pendingImport(job)) return false;
+    if (excludeFree && job.localPlan === "free") return false;
+    if (!emailSet && !group) return true;
+    const email = job.email.toLowerCase();
+    return (!emailSet || emailSet.has(email)) && (!group || group.emails.has(email) !== group.exclude);
+  });
   const total = visibleJobs.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const page = Math.min(requestedPage, totalPages);
@@ -622,13 +715,28 @@ async function sendJobsPage(res, requestedPage, emailFilter = null) {
     jobs: visibleJobs.slice(start, start + PAGE_SIZE).map(publicJob),
     selection: visibleJobs.map(publicSelectionJob),
     pagination: { page, pageSize: PAGE_SIZE, total, totalPages, totalAll: allJobs.length },
-    filter: { active: Boolean(emailSet), requested: emailFilter?.length || 0, matched: total },
+    filter: { active: Boolean(emailSet || group || blockedOnly || pendingOnly || excludeFree), requested: emailFilter?.length || 0, matched: total },
     stats: {
+      blocked: allJobs.filter((job) => job.autoRepairBlocked).length,
+      pending: allJobs.filter(pendingImport).length,
+      held: allJobs.filter((job) => loginHold(job) || job.securityCheckRequired).map((job) => job.id),
       active: allJobs.filter(occupiesActiveSlot).length,
       queued: allJobs.filter((job) => job.status === "queued").length,
       completed: allJobs.filter((job) => job.status === "completed").length,
     },
   });
+}
+
+function normalizeGroupFilter(value) {
+  if (!Array.isArray(value?.emails) || typeof value.exclude !== "boolean") {
+    throw httpError(400, "分组筛选格式错误");
+  }
+  const emails = new Set();
+  for (const email of value.emails) {
+    if (typeof email !== "string" || !isEmail(email)) throw httpError(400, "分组邮箱格式错误");
+    emails.add(email.toLowerCase());
+  }
+  return { emails, exclude: value.exclude };
 }
 
 function normalizeEmailFilter(value) {
@@ -651,6 +759,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
   const outputPath = path.join(outputDir, "sub2api-import-oauth.json");
   const checkpointPath = path.join(outputDir, LOGIN_CHECKPOINT_FILENAME);
   const totpResultPath = path.join(outputDir, TOTP_SETUP_RESULT_FILENAME);
+  const totpRotateResultPath = path.join(outputDir, TOTP_ROTATE_RESULT_FILENAME);
   const passwordAddResultPath = path.join(outputDir, PASSWORD_ADD_RESULT_FILENAME);
   await fs.mkdir(outputDir, { recursive: true });
 
@@ -668,6 +777,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     outputPath,
     checkpointPath,
     totpResultPath,
+    totpRotateResultPath,
     passwordAddResultPath,
     logs: "",
     lastError: null,
@@ -698,7 +808,6 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     queuedMode: "full",
     queuedAt: new Date().toISOString(),
     queuedStartPrompt: "正在建立登录会话",
-    directTlsFallbackAttempted: false,
     fallbackInProgress: false,
     totpSetupSecret: null,
     totpSetupUri: null,
@@ -712,6 +821,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     totpKnownEnabled: false,
     totpSetupAttempt: 0,
     totpResultLoading: false,
+    totpRotation: null,
     proxyRiskRetryCount: 0,
     proxyConnectionFailureCount: 0,
     proxyRiskRestarting: false,
@@ -754,7 +864,7 @@ function scheduleQueuedJobs() {
     job.queueRunId = queueRunId;
     job.status = mode === "refresh"
       ? "refreshing"
-      : mode === "totp_setup"
+      : mode === "totp_setup" || mode === "totp_rotate"
         ? "totp_starting"
         : mode === "password_add"
           ? "password_add_starting"
@@ -763,9 +873,11 @@ function scheduleQueuedJobs() {
       ? "正在使用已有刷新令牌直接生成新授权"
       : mode === "totp_setup"
         ? "正在重新验证账号并准备设置 2FA"
-        : mode === "password_add"
-          ? "正在重新验证账号并准备添加密码"
-          : "正在建立登录会话");
+        : mode === "totp_rotate"
+          ? "正在自动登录并更换已绑定的 2FA 密钥"
+          : mode === "password_add"
+            ? "正在重新验证账号并准备添加密码"
+            : "正在建立登录会话");
     job.queuedAt = null;
     touch(job);
     void saveJobMetadata(job).catch(() => {});
@@ -777,12 +889,14 @@ function scheduleQueuedJobs() {
 
 async function prepareAndLaunchJob(job, mode, queueRunId) {
   try {
-    if (["full", "totp_setup", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
+    if (["full", "totp_setup", "totp_rotate", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
     if (!isActive(job.status) || job.status === "queued" || job.queueRunId !== queueRunId) return;
     launchJob(job, { mode });
   } catch (error) {
     if (mode === "totp_setup") {
       restoreTotpSetupFailure(job, `准备 2FA 设置失败：${error.message}`);
+    } else if (mode === "totp_rotate") {
+      restoreTotpRotateFailure(job, `准备 2FA 更换失败：${error.message}`);
     } else if (mode === "password_add") {
       restorePasswordAddFailure(job, `准备添加密码失败：${error.message}`);
     } else {
@@ -831,6 +945,16 @@ function launchJob(job, options = {}) {
           "--totp-result",
           job.totpResultPath,
           ...(job.totpSetupResumesAuthorization ? ["--resume-checkpoint", job.checkpointPath] : []),
+          "--verbose",
+        ]
+    : mode === "totp_rotate"
+      ? [
+          PROTOCOL_SCRIPT,
+          "--email",
+          job.email,
+          "--rotate-totp",
+          "--totp-result",
+          job.totpRotateResultPath || path.join(path.dirname(job.outputPath), TOTP_ROTATE_RESULT_FILENAME),
           "--verbose",
         ]
     : mode === "password_add"
@@ -885,6 +1009,7 @@ function launchJob(job, options = {}) {
     void withEmailJobLock(job.email, async () => {
       if (job.runId !== runId) return;
       if (mode === "totp_setup") restoreTotpSetupFailure(job, `无法启动 2FA 设置进程：${error.message}`);
+      else if (mode === "totp_rotate") restoreTotpRotateFailure(job, `无法启动 2FA 更换进程：${error.message}`);
       else if (mode === "password_add") restorePasswordAddFailure(job, `无法启动添加密码进程：${error.message}`);
       else failJob(job, `无法启动登录进程：${error.message}`);
     });
@@ -906,22 +1031,29 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     scheduleQueuedJobs();
     return;
   }
+  if (mode === "totp_rotate") {
+    await finishTotpRotate(job, code, signal);
+    scheduleQueuedJobs();
+    return;
+  }
   if (mode === "password_add") {
     await finishPasswordAdd(job, code, signal);
     scheduleQueuedJobs();
     return;
   }
-  if (["canceled", "reauth_required"].includes(job.status)) {
+  if (["canceled", "reauth_required", "email_required"].includes(job.status)) {
     await finishSub2ApiAutoRepairFailure(job);
     scheduleQueuedJobs();
     return;
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
+    job.localPlan = await localPlan(job);
     job.loginCheckpointAvailable = false;
     job.status = "completed";
     job.prompt = "授权完成，可以下载导入文件";
     job.completedAt = new Date().toISOString();
+    recordEvent(job, mode === "full" ? "login" : "renewed", job.completedAt);
     touch(job);
     await saveJobMetadata(job);
     await finishSub2ApiAutoRepairSuccess(job);
@@ -948,6 +1080,8 @@ function handleChildCloseFailure(job, mode, runId, error) {
     job.totpSetupError = `${message}；已保留 2FA 结果文件，请重试保存`;
     job.runMode = null;
     job.runId = null;
+  } else if (mode === "totp_rotate") {
+    restoreTotpRotateFailure(job, message);
   } else if (mode === "password_add") {
     restorePasswordAddFailure(job, message);
   } else {
@@ -959,7 +1093,8 @@ function handleChildCloseFailure(job, mode, runId, error) {
 }
 
 async function retryJob(job, options = {}) {
-  if (!["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)) {
+  if (loginHold(job)) throw httpError(409, loginHold(job));
+  if (!["failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status)) {
     throw httpError(409, "当前任务不需要重新授权");
   }
   const retryingSecurityCheck = Boolean(job.securityCheckRequired);
@@ -988,7 +1123,6 @@ async function retryJob(job, options = {}) {
   job.attempt += 1;
   job.proxyRiskRetryCount = 0;
   job.proxyConnectionFailureCount = 0;
-  job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
@@ -1009,6 +1143,7 @@ async function retryJob(job, options = {}) {
 }
 
 async function regenerateJob(job, options = {}) {
+  if (loginHold(job)) throw httpError(409, loginHold(job));
   if (job.status !== "completed" || !job.resultSaved) {
     throw httpError(409, "只能为已经完成的任务重新生成授权");
   }
@@ -1026,16 +1161,17 @@ async function regenerateJob(job, options = {}) {
   job.attempt += 1;
   job.proxyRiskRetryCount = 0;
   job.proxyConnectionFailureCount = 0;
-  job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
   recordJobOperation(job, "reauthorize");
+  recordEvent(job, "refresh");
   appendJobLog(job, `\n[refresh] 第 ${job.attempt} 次生成：优先使用已有刷新令牌。\n`);
   enqueueJob(job, "refresh", "正在使用已有刷新令牌直接生成新授权");
 }
 
 async function forceReloginJob(job, options = {}, context = {}) {
+  if (loginHold(job)) throw httpError(409, loginHold(job));
   if (!canForceRelogin(job)) {
     throw httpError(409, "当前任务正在进行中，不能重新登录");
   }
@@ -1070,7 +1206,6 @@ async function forceReloginJob(job, options = {}, context = {}) {
   job.totpSetupError = null;
   job.proxyRiskRetryCount = 0;
   job.proxyConnectionFailureCount = 0;
-  job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
@@ -1104,12 +1239,13 @@ async function reloadMissingJobCredentials(job) {
     && job.proxyUrl
   ) return;
   const stored = await loadStoredLoginCredentials(job.email);
+  const blockOldSecret = isOldSecretBlocked(job.totpRotation);
   job.password ||= stored.password;
-  job.totpSecret ||= stored.totpSecret;
+  if (!blockOldSecret) job.totpSecret ||= stored.totpSecret;
   job.proxyUrl ||= stored.proxyUrl;
   if (job.password) job.hasPasswordCredential = true;
   if (job.totpSecret) job.hasTotpCredential = true;
-  if (stored.password || stored.totpSecret || stored.proxyUrl) {
+  if (stored.password || (!blockOldSecret && stored.totpSecret) || stored.proxyUrl) {
     await saveStoredLoginCredentials(job.email, job);
   }
 }
@@ -1149,7 +1285,6 @@ async function startTotpSetup(job, options = {}) {
   job.totpSetupResumesAuthorization = resumeAuthorization;
   job.proxyRiskRetryCount = 0;
   job.proxyConnectionFailureCount = 0;
-  job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
@@ -1187,7 +1322,6 @@ async function startPasswordAdd(job, options = {}) {
   job.passwordAddError = null;
   job.proxyRiskRetryCount = 0;
   job.proxyConnectionFailureCount = 0;
-  job.directTlsFallbackAttempted = false;
   job.proxyRiskRestarting = false;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
@@ -1459,10 +1593,50 @@ function consumeOutput(job, rawText) {
     job.loginCheckpointAvailable = true;
   }
 
-  if (scan.includes("[proxy-risk-retry]")) {
-    void restartAfterProxyRisk(job, {
-      connectionFailure: scan.includes("PROXY_CONNECTION_RETRY"),
-    }).catch((error) => {
+  if (scan.includes("[security-check-required]") || /PROXY_RISK_CONTROL:.*(?:security-check page|安全校验)/i.test(scan)) {
+    if (job.runMode === "totp_setup") {
+      job.totpSetupError = "本次登录需要浏览器安全校验，2FA 尚未设置";
+      touch(job);
+      return;
+    }
+    if (job.runMode === "totp_rotate") {
+      if (job.totpRotation) {
+        job.totpRotation.lastErrorCategory = "owner_verification_required";
+        job.totpRotation.lastErrorMessage = "需要浏览器安全校验，已暂停自动更换。";
+      }
+      touch(job);
+      return;
+    }
+    if (job.runMode === "password_add") {
+      job.passwordAddError = "添加密码需要浏览器安全校验，请在官方页面处理";
+      touch(job);
+      return;
+    }
+    requireBrowserSecurityCheck(job);
+    return;
+  }
+
+  if (scan.includes("[profile-security-check-required]")) {
+    if (job.runMode === "totp_setup") {
+      job.totpSetupError = "账号资料校验未通过，2FA 尚未设置";
+      touch(job);
+      return;
+    }
+    if (job.runMode === "password_add") {
+      job.passwordAddError = "账号资料校验未通过，密码尚未添加";
+      touch(job);
+      return;
+    }
+    requireProfileSecurityCheck(job);
+    return;
+  }
+
+  if (scan.includes("[proxy-risk-retry]") && scan.includes("PROXY_RISK_CONTROL")) {
+    finishProxyRiskRetries(job, "连接检测未通过，已停止自动重试，请核实网络状态");
+    return;
+  }
+  if (scan.includes("[proxy-risk-retry]") && scan.includes("PROXY_CONNECTION_RETRY")) {
+    void restartAfterConnectionFailure(job).catch((error) => {
       finishProxyRiskRetries(job, `自动更换代理会话失败：${error.message}`);
     });
     return;
@@ -1473,6 +1647,27 @@ function consumeOutput(job, rawText) {
     return;
   }
 
+  if (job.runMode === "totp_rotate" && scan.includes("[3/4] Disable existing TOTP factor")) {
+    if (job.totpRotation) job.totpRotation.disableAttempted = true;
+    setStage(job, "working", "正在停用旧 2FA 验证器");
+  }
+  if (job.runMode === "totp_rotate" && scan.includes("[2fa-rotate-old-disabled]")) {
+    if (job.totpRotation) job.totpRotation.disableAttempted = true;
+    setStage(job, "working", "旧 2FA 已停用，正在绑定新 2FA");
+  }
+  if (job.runMode === "totp_rotate" && scan.includes("[2fa-rotate-enrolled]")) {
+    setStage(job, "working", "新 2FA 密钥已生成，正在自动激活");
+  }
+  if (job.runMode === "totp_rotate" && scan.includes("[2fa-rotate-verified]")) {
+    setStage(job, "working", "官方已核实更换，正在加密保存新密钥");
+  }
+  if (job.runMode === "totp_rotate" && scan.includes("[2fa-rotate-reauth-required]")) {
+    if (job.totpRotation) {
+      job.totpRotation.lastErrorCategory = "owner_verification_required";
+      job.totpRotation.lastErrorMessage = "官方要求重新验证身份，已暂停自动更换。";
+    }
+    touch(job);
+  }
   if (job.runMode === "totp_setup" && scan.includes("[2fa-setup-ready]") && !job.totpResultLoading && !job.totpSetupSecret) {
     job.totpResultLoading = true;
     setStage(job, "working", "2FA 密钥已经生成，正在安全读取");
@@ -1496,36 +1691,6 @@ function consumeOutput(job, rawText) {
     setStage(job, "working", "2FA 已激活，正在安全保存密钥");
   }
 
-  if (scan.includes("[security-check-required]")) {
-    if (job.runMode === "totp_setup") {
-      job.totpSetupError = "本次登录需要浏览器安全校验，2FA 尚未设置";
-      touch(job);
-      return;
-    }
-    if (job.runMode === "password_add") {
-      job.passwordAddError = "添加密码需要浏览器安全校验，请稍后重试或更换代理 IP";
-      touch(job);
-      return;
-    }
-    requireBrowserSecurityCheck(job);
-    return;
-  }
-
-  if (scan.includes("[profile-security-check-required]")) {
-    if (job.runMode === "totp_setup") {
-      job.totpSetupError = "账号资料校验未通过，2FA 尚未设置";
-      touch(job);
-      return;
-    }
-    if (job.runMode === "password_add") {
-      job.passwordAddError = "账号资料校验未通过，密码尚未添加";
-      touch(job);
-      return;
-    }
-    requireProfileSecurityCheck(job);
-    return;
-  }
-
   if (scan.includes("ACCOUNT_PROFILE_REQUIRED")) {
     failAccountProfileRequired(job);
     return;
@@ -1533,6 +1698,10 @@ function consumeOutput(job, rawText) {
 
   const sessionErrorLines = [...scan.matchAll(/^\[error\]\s*([^\r\n]+)/gim)];
   const latestSessionError = sessionErrorLines.at(-1)?.[1] || "";
+  if (isEmailRequiredError(scan)) {
+    markEmailRequired(job, latestSessionError || "Codex 授权返回登录页，需要重新输入邮箱");
+    return;
+  }
   if (/Your sign-in session is no longer valid|["']code["']\s*:\s*["'](?:invalid_state|invalid_auth_step)["']|Invalid authorization step/i.test(latestSessionError)) {
     if (job.runMode === "totp_setup") {
       job.totpSetupError = "设置 2FA 时登录状态失效，请稍后重试";
@@ -1549,6 +1718,7 @@ function consumeOutput(job, rawText) {
   }
 
   if (scan.includes("[auth-expired]")) {
+    if (text.includes("[auth-expired]")) recordEvent(job, "expired");
     stopSmsPolling(job);
     releaseSmsNumber(job, "idle");
     job.currentPhone = null;
@@ -1663,6 +1833,8 @@ function consumeOutput(job, rawText) {
     const errorMessage = extractResponseMessage(errorMatches.at(-1)[1]);
     if (job.runMode === "totp_setup") {
       job.totpSetupError = errorMessage;
+    } else if (job.runMode === "totp_rotate") {
+      if (job.totpRotation) job.totpRotation.lastErrorMessage = errorMessage;
     } else if (job.runMode === "password_add") {
       job.passwordAddError = errorMessage;
     } else {
@@ -1672,20 +1844,12 @@ function consumeOutput(job, rawText) {
   touch(job);
 }
 
-async function restartAfterProxyRisk(job, options = {}) {
+async function restartAfterConnectionFailure(job) {
   if (job.proxyRiskRestarting || isTerminalStatus(job.status)) return;
   job.proxyRiskRestarting = true;
   const mode = job.runMode || job.queuedMode || "full";
   try {
-    if (!job.proxyUrl) {
-      if (job.directTlsFallbackAttempted) {
-        finishProxyRiskRetries(job, "Cloudflare 安全校验未能完成，直连 TLS 指纹筛选已经使用过，请稍后重试");
-        return;
-      }
-      job.directTlsFallbackAttempted = true;
-      const fallbackProfile = await directTlsProfileProbe.resolve();
-      appendJobLog(job, `[tls] Cloudflare 求解未完成，正在启用直连 TLS 指纹筛选兜底（${fallbackProfile}）。\n`);
-    } else if (!proxySupportsSessionRotation(job.proxyUrl)) {
+    if (!job.proxyUrl || !proxySupportsSessionRotation(job.proxyUrl)) {
       finishProxyRiskRetries(
         job,
         "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试",
@@ -1693,18 +1857,16 @@ async function restartAfterProxyRisk(job, options = {}) {
       return;
     }
     if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
-      finishProxyRiskRetries(job, `代理会话已自动更换 ${MAX_PROXY_RISK_RETRIES} 次，仍然触发安全校验`);
+      finishProxyRiskRetries(job, "已达到连接重试上限");
       return;
     }
-    if (options.connectionFailure) {
-      job.proxyConnectionFailureCount = (job.proxyConnectionFailureCount || 0) + 1;
-      if (job.proxyConnectionFailureCount >= MAX_PROXY_CONNECTION_FAILURES) {
-        finishProxyRiskRetries(
-          job,
-          `代理连接连续失败 ${MAX_PROXY_CONNECTION_FAILURES} 次，已停止自动重试`,
-        );
-        return;
-      }
+    job.proxyConnectionFailureCount = (job.proxyConnectionFailureCount || 0) + 1;
+    if (job.proxyConnectionFailureCount >= MAX_PROXY_CONNECTION_FAILURES) {
+      finishProxyRiskRetries(
+        job,
+        `代理连接连续失败 ${MAX_PROXY_CONNECTION_FAILURES} 次，已停止自动重试`,
+      );
+      return;
     }
 
     stopMailPolling(job);
@@ -1724,29 +1886,23 @@ async function restartAfterProxyRisk(job, options = {}) {
     job.restartRequired = false;
     appendJobLog(
       job,
-      options.connectionFailure
-        ? `[proxy] 代理连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`
-        : `[proxy] 登录阶段触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话，正在继续更换。\n`,
+      `[proxy] 代理连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`,
     );
-    if (options.connectionFailure) {
-      const retryDelay = Math.min(
-        PROXY_CONNECTION_RETRY_MAX_MS,
-        PROXY_CONNECTION_RETRY_BASE_MS * (2 ** Math.min(job.proxyConnectionFailureCount - 1, 4)),
-      );
-      job.status = "starting";
-      job.prompt = `代理连接失败，${Math.ceil(retryDelay / 1_000)} 秒后更换会话`;
-      touch(job);
-      await saveJobMetadata(job);
-      await delay(retryDelay);
-      if (job.runId !== restartRunId || isTerminalStatus(job.status)) return;
-    }
+    const retryDelay = Math.min(
+      PROXY_CONNECTION_RETRY_MAX_MS,
+      PROXY_CONNECTION_RETRY_BASE_MS * (2 ** Math.min(job.proxyConnectionFailureCount - 1, 4)),
+    );
+    job.status = "starting";
+    job.prompt = `代理连接失败，${Math.ceil(retryDelay / 1_000)} 秒后更换会话`;
+    touch(job);
+    await saveJobMetadata(job);
+    await delay(retryDelay);
+    if (job.runId !== restartRunId || isTerminalStatus(job.status)) return;
     job.proxyRiskRestarting = false;
     enqueueJob(
       job,
       mode,
-      options.connectionFailure
-        ? `代理连接失败，正在更换会话；HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}`
-        : `代理触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话`,
+      `代理连接失败，正在更换会话；HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}`,
     );
   } finally {
     job.proxyRiskRestarting = false;
@@ -1759,6 +1915,10 @@ function finishProxyRiskRetries(job, message) {
     restoreTotpSetupFailure(job, message);
     return;
   }
+  if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
+    restoreTotpRotateFailure(job, message);
+    return;
+  }
   if (job.runMode === "password_add" || job.queuedMode === "password_add") {
     restorePasswordAddFailure(job, message);
     scheduleQueuedJobs();
@@ -1766,7 +1926,8 @@ function finishProxyRiskRetries(job, message) {
   }
   if (job.resultSaved) {
     job.status = "completed";
-    job.prompt = "原授权文件仍然可用，自动更换代理未能完成本次操作";
+    job.prompt = "已保留原授权文件，本次连接未完成";
+    recordEvent(job, "network");
     job.lastError = message;
     job.runMode = null;
     job.child?.kill("SIGTERM");
@@ -1788,6 +1949,8 @@ function requireReauthorization(job, message) {
   releaseSmsNumber(job, "idle");
   job.status = "reauth_required";
   job.prompt = "登录状态已失效，需要重新授权";
+  recordEvent(job, "expired");
+  void saveJobMetadata(job).catch(() => {});
   job.lastError = message;
   job.phoneError = null;
   job.restartRequired = true;
@@ -1800,12 +1963,14 @@ function requireBrowserSecurityCheck(job) {
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
   job.status = "failed";
-  job.prompt = "手机号绑定需要浏览器安全校验";
-  job.lastError = "邮箱登录已经成功，但服务端拒绝了本次纯协议短信请求；可以手动重试，若仍被拒绝则需要稍后再试";
+  job.prompt = "需要人工安全校验";
+  job.lastError = "请先在官方页面完成人工安全校验，已暂停自动重登";
   job.phoneError = null;
   job.securityCheckRequired = true;
+  recordEvent(job, "security");
   job.child?.kill("SIGTERM");
   touch(job);
+  void saveJobMetadata(job).catch(() => {});
 }
 
 function requireProfileSecurityCheck(job) {
@@ -1814,9 +1979,10 @@ function requireProfileSecurityCheck(job) {
   releaseSmsNumber(job, "idle");
   job.status = "failed";
   job.prompt = "账号资料创建需要安全校验";
-  job.lastError = "邮箱验证码已经通过，但账号资料创建仍被 Sentinel 安全校验拒绝；可以点击重新授权再次生成动态校验令牌";
+  job.lastError = "请先在官方页面完成资料安全校验，已暂停自动重登";
   job.phoneError = null;
   job.securityCheckRequired = true;
+  recordEvent(job, "security");
   job.child?.kill("SIGTERM");
   touch(job);
   void saveJobMetadata(job).catch(() => {});
@@ -1828,6 +1994,7 @@ function failAccountProfileRequired(job) {
   releaseSmsNumber(job, "idle");
   job.status = "failed";
   job.prompt = "账号注册资料未完成";
+  recordEvent(job, "profile");
   job.lastError = "邮箱验证已经成功，但该邮箱还没有完成账号资料填写。请先在官方页面完成姓名和出生日期后再重新授权。";
   job.phoneError = null;
   job.child?.kill("SIGTERM");
@@ -1839,6 +2006,7 @@ function markResumeAvailable(job, reason = "登录流程中断") {
   stopMailPolling(job);
   stopSmsPolling(job);
   job.status = "resume_available";
+  recordEvent(job, "interrupted");
   job.prompt = "邮箱登录检查点仍然有效，可以继续手机号绑定";
   job.lastError = `${reason}，继续时会优先恢复已保存状态；状态失效才重新获取邮箱验证码`;
   job.child = null;
@@ -2244,6 +2412,15 @@ async function cancelJob(job) {
     scheduleQueuedJobs();
     return;
   }
+  if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
+    stopMailPolling(job);
+    job.runId = crypto.randomUUID();
+    job.child?.kill("SIGTERM");
+    job.child = null;
+    await finishTotpRotate(job, 1, "SIGTERM");
+    scheduleQueuedJobs();
+    return;
+  }
   if (job.runMode === "password_add" || job.queuedMode === "password_add") {
     stopMailPolling(job);
     job.runId = crypto.randomUUID();
@@ -2262,6 +2439,7 @@ async function cancelJob(job) {
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
   job.status = "canceled";
+  recordEvent(job, "canceled");
   job.prompt = "流程已取消";
   job.child?.kill("SIGTERM");
   job.child = null;
@@ -2361,6 +2539,22 @@ async function buildSub2ApiUploadPayload(downloadable) {
     proxies: uniqueByJson(proxies),
     accounts,
   };
+}
+
+// 上传时未显式选代理，默认按名称绑定 Zoro 出口；代理列表读取失败不阻断上传。
+async function resolveSub2ApiUploadProxyId(config) {
+  if (config.proxyId > 0) return config.proxyId;
+  try {
+    const payload = await requestSub2Api(config, "/api/v1/admin/proxies/all");
+    const proxies = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : [];
+    const match = proxies.find((proxy) => {
+      const id = Number(proxy?.id);
+      return String(proxy?.name || "").trim().toLowerCase() === "zoro" && Number.isSafeInteger(id) && id > 0;
+    });
+    return match ? Number(match.id) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function normalizeSub2ApiConfig(value) {
@@ -2806,7 +3000,10 @@ function isAutoRepairCoolingDown(job) {
 }
 
 function getAutoRepairEligibility(job) {
-  if (job.autoRepairBlocked) return { eligible: false, reason: "账号已确认封禁、删除或永久停用" };
+  if (loginHold(job) || job.securityCheckRequired) return { eligible: false, reason: loginHold(job) || "需人工安全校验" };
+  if (job.totpRotation && ACTIVE_ROTATION_PHASES.has(job.totpRotation.phase)) {
+    return { eligible: false, reason: "该账号正在更换或核实 2FA，已暂停自动修复" };
+  }
   if (!job.lastAuthAutomated) return { eligible: false, reason: job.lastAuthAutomationReason || "上次授权不是全自动完成" };
   const requirements = job.lastAuthRequirements || {};
   if (requirements.password && !job.password) return { eligible: false, reason: "已保存的密码无法读取" };
@@ -2894,7 +3091,7 @@ async function finishSub2ApiAutoRepairFailure(job) {
   job.autoRepairLastAttemptAt = new Date().toISOString();
   job.autoRepairLastError = job.autoRepairBlockedReason || job.lastError || "自动重新登录并授权未完成";
   appendJobLog(job, job.autoRepairBlocked
-    ? "[monitor] 自动授权确认账号已永久不可用，已停止后续巡检。\n"
+    ? "[monitor] 自动授权发现账号受限，已停止后续巡检。\n"
     : `[monitor] 本次自动授权未完成，${Math.max(1, Math.round(SUB2API_AUTO_REPAIR_COOLDOWN_MS / 60_000))} 分钟内不会重复启动。\n`);
   if (!job.autoRepairBlocked) {
     job.autoRepairPendingAccountIds = [];
@@ -2908,6 +3105,9 @@ async function exportSourceAccounts(res, ids) {
   const selected = resolveSelectedJobs(ids);
   const lines = [];
   for (const job of selected) {
+    if (isOldSecretBlocked(job.totpRotation)) {
+      throw httpError(409, `${job.email}：${rotationBlockMessage(job.totpRotation)}`);
+    }
     let password = job.password || "";
     let totpSecret = job.totpSecret || "";
     if ((!password && job.hasPasswordCredential) || (!totpSecret && job.hasTotpCredential)) {
@@ -2972,6 +3172,7 @@ function publicJob(job) {
     lastOperationType: job.lastOperationType || "initial_authorization",
     completedAt: job.completedAt,
     lastError: job.lastError,
+    isFree: job.localPlan === "free",
     canDownload: Boolean(job.resultSaved),
     loginMode: job.loginMode || (job.mailApiUrl ? "email_otp" : "manual"),
     hasTotpKey: Boolean(job.totpSecret || job.hasTotpCredential),
@@ -2991,16 +3192,20 @@ function publicJob(job) {
     smsStatus: job.smsStatus,
     smsError: job.smsError,
     securityCheckRequired: Boolean(job.securityCheckRequired),
-    canRetry: ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
+    pendingImport: pendingImport(job),
+    canRetry: !loginHold(job) && ["failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status),
     canResume: job.status === "resume_available",
-    canRegenerate: job.status === "completed" && job.resultSaved,
+    canRegenerate: !loginHold(job) && job.status === "completed" && job.resultSaved,
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
+    canRotateTotp: canRotateTotp(job),
+    totpRotation: publicJobTotpRotation(job),
     canAddPassword: canAddPassword(job),
     restartRequired: job.restartRequired,
     proxyConfigured: Boolean(job.proxyUrl),
     autoRepairEligible: autoRepair.eligible,
     autoRepairEligibilityReason: autoRepair.reason,
+    accountRestriction: job.autoRepairBlocked ? accountRestriction(job.autoRepairBlockedReason) || "账号受限" : null,
     autoRepairBlocked: Boolean(job.autoRepairBlocked),
     autoRepairBlockedReason: job.autoRepairBlockedReason || null,
     autoRepairLastAttemptAt: job.autoRepairLastAttemptAt || null,
@@ -3013,30 +3218,680 @@ function publicJob(job) {
 
 function publicSelectionJob(job) {
   return {
+    securityCheckRequired: Boolean(job.securityCheckRequired),
     id: job.id,
     email: job.email,
     status: job.status,
+    isFree: job.localPlan === "free",
     canDownload: Boolean(job.resultSaved),
-    canRetry: ["failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
-    canRegenerate: job.status === "completed" && job.resultSaved,
+    pendingImport: pendingImport(job),
+    canRetry: !loginHold(job) && ["failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status),
+    canRegenerate: !loginHold(job) && job.status === "completed" && job.resultSaved,
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
+    canRotateTotp: canRotateTotp(job),
     canAddPassword: canAddPassword(job),
   };
 }
 
+function loginHold(job) {
+  if (job.autoRepairBlocked) return "账号已停用、暂停或删除，不再重复登录";
+  const rotationHold = rotationBlockMessage(job.totpRotation);
+  if (rotationHold) return rotationHold;
+  if (pendingImport(job)) return "已有新授权待导入 Magpie，请勿重复登录";
+  return null;
+}
+
 function canForceRelogin(job) {
-  return ["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(job.status);
+  return !loginHold(job) && isTerminalStatus(job.status);
 }
 
 function canSetupTotp(job) {
-  if (job.totpSecret || job.hasTotpCredential || job.totpKnownEnabled) return false;
+  if (job.autoRepairBlocked || job.securityCheckRequired) return false;
+  if (job.totpSecret || job.hasTotpCredential || job.totpKnownEnabled || job.totpRotation) return false;
   if (job.status === "completed" && job.resultSaved) return true;
   return Boolean(job.loginCheckpointAvailable)
     && ["phone", "phone_otp", "resume_available", "failed", "canceled", "reauth_required"].includes(job.status);
 }
 
+function canRotateTotp(job) {
+  return Boolean(
+    job.totpRotation
+    || job.totpSecret
+    || job.hasTotpCredential
+    || job.totpKnownEnabled
+  );
+}
+
+function publicJobTotpRotation(job) {
+  return buildPublicRotation(job.totpRotation, {
+    email: job.email,
+    jobId: job.id,
+    hasTransientSecret: pendingLocalRotationSecrets.has(job.id),
+  });
+}
+
+async function handleRotateTotpStart(job, body = {}) {
+  const current = job.totpRotation;
+  if (current && DUPLICATE_BLOCKED_PHASES.has(current.phase)) {
+    appendRotationEvent(current, {
+      phase: current.phase,
+      result: "duplicate_prevented",
+      note: "已阻止重复点击再次发起更换，保留当前进度",
+    });
+    await saveJobMetadata(job);
+    return {
+      status: 409,
+      payload: {
+        error: `当前 2FA 更换处于「${publicJobTotpRotation(job).phaseLabel}」，未重复发起变更`,
+        duplicatePrevented: true,
+      },
+    };
+  }
+  if (!canRotateTotp(job)) {
+    throw httpError(409, "该账号尚未绑定 2FA，请使用「首次设置 2FA」");
+  }
+  const confirmEmail = String(body.confirmEmail || "").trim().toLowerCase();
+  if (!confirmEmail || confirmEmail !== job.email.toLowerCase()) {
+    if (current) {
+      appendRotationEvent(current, {
+        phase: current.phase,
+        result: "rejected",
+        errorCategory: "identity_mismatch",
+        note: "确认邮箱与选中账号不一致，未变更账号或本地资料",
+      });
+      await saveJobMetadata(job);
+    }
+    throw httpError(400, "确认的账号邮箱与当前选中账号不匹配，未发起任何变更");
+  }
+  if (body.confirmIntent !== true) {
+    throw httpError(400, "请先明确确认更换已绑定验证器密钥的意图");
+  }
+  const autoExecute = body.autoExecute === true;
+  if (autoExecute) {
+    if (job.autoRepairBlocked) {
+      throw httpError(409, "账号已停用、暂停或删除，已禁止自动更换 2FA");
+    }
+    if (job.securityCheckRequired) {
+      throw httpError(409, "该账号当前需要人工安全校验，请先在官方页面核实后再更换 2FA");
+    }
+    if (isActive(job.status)) {
+      throw httpError(409, "当前任务正在运行中，请稍候完成后再更换 2FA");
+    }
+    await reloadMissingJobCredentials(job);
+    if (!job.totpSecret) {
+      throw httpError(409, "未能从 Windows 加密存储读取旧 2FA 密钥，无法自动更换");
+    }
+    if (Object.hasOwn(body, "proxyUrl")) {
+      const nextProxyUrl = normalizeProxyUrl(body.proxyUrl);
+      if (nextProxyUrl !== job.proxyUrl) {
+        await saveStoredLoginCredentials(job.email, {
+          password: job.password,
+          totpSecret: job.totpSecret,
+          proxyUrl: nextProxyUrl,
+        });
+        job.proxyUrl = nextProxyUrl;
+      }
+    }
+  }
+  const simplifiedConfirm = body.simplifiedConfirm === true;
+  const hasBackupAccess = body.hasBackupAccess === true;
+  const backupAccessMethod = typeof body.backupAccessMethod === "string" ? body.backupAccessMethod.trim() : "";
+  const idempotencyKey = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim().slice(0, 64) : null;
+  if (current && idempotencyKey && current.idempotencyKey === idempotencyKey && current.phase === "completed") {
+    return { status: 200, payload: { duplicatePrevented: true } };
+  }
+  const nextState = createInitialRotationState({
+    email: job.email,
+    oldSecret: job.totpSecret || "",
+    backupAccessMethod,
+    hasBackupAccess,
+    simplifiedConfirm,
+    idempotencyKey,
+  });
+  if (autoExecute && nextState.phase === "in_progress") {
+    nextState.ownerActionRequired = false;
+  }
+  job.totpRotation = nextState;
+  recordJobOperation(job, "rotate_2fa");
+  const isSafetyBlocked = nextState.phase === "safety_blocked";
+  appendJobLog(
+    job,
+    isSafetyBlocked
+      ? `[2fa-rotate] (${nextState.maskedEmail}) 未确认备用验证方式，已暂停以避免锁死账号。\n`
+      : autoExecute
+        ? `[2fa-rotate] (${nextState.maskedEmail}) 已确认更换意图，正在自动更换 2FA 密钥。\n`
+        : `[2fa-rotate] (${nextState.maskedEmail}) 已确认更换意图，等待官方安全设置更换。\n`,
+  );
+  if (autoExecute && !isSafetyBlocked) {
+    job.totpRotateResultPath ||= path.join(path.dirname(job.outputPath), TOTP_ROTATE_RESULT_FILENAME);
+    await removePrivateFile(job.totpRotateResultPath);
+    job.proxyRiskRetryCount = 0;
+    job.proxyConnectionFailureCount = 0;
+    job.proxyRiskRestarting = false;
+    job.proxySessionAttemptIds.clear();
+    job.proxyAttemptParserTail = "";
+    job.parserTail = "";
+    job.lastError = null;
+    enqueueJob(job, "totp_rotate", "正在自动登录并更换已绑定的 2FA 密钥");
+  }
+  touch(job);
+  await saveJobMetadata(job);
+  return {
+    status: 200,
+    payload: {
+      started: !isSafetyBlocked,
+      autoExecuting: Boolean(autoExecute && !isSafetyBlocked),
+      safetyBlocked: isSafetyBlocked,
+    },
+  };
+}
+
+async function finishTotpRotate(job, code, signal) {
+  const resultPath = job.totpRotateResultPath || path.join(path.dirname(job.outputPath), TOTP_ROTATE_RESULT_FILENAME);
+  const state = job.totpRotation || createInitialRotationState({
+    email: job.email,
+    oldSecret: job.totpSecret || "",
+    simplifiedConfirm: true,
+  });
+  job.totpRotation = state;
+
+  let result = null;
+  try {
+    result = JSON.parse(await fs.readFile(resultPath, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      state.lastErrorCategory = "rotate_result_unreadable";
+      state.lastErrorMessage = `读取 2FA 更换结果失败：${error.message}`;
+    }
+  }
+
+  let removeResult = false;
+  if (result?.not_enabled === true) {
+    state.phase = "canceled";
+    state.officialStatus = "not_started";
+    state.localStatus = "unchanged";
+    state.ownerActionRequired = false;
+    state.lastErrorCategory = "totp_not_enabled";
+    state.lastErrorMessage = "官方账号当前未启用 TOTP 验证器，未做任何变更。";
+    appendRotationEvent(state, {
+      phase: "canceled",
+      result: "not_enabled",
+      errorCategory: "totp_not_enabled",
+      note: "官方账号未启用 TOTP，无需更换",
+    });
+    job.prompt = "账号当前未启用 TOTP，未做变更";
+    removeResult = true;
+  } else if (result?.official_confirmed === true && result?.secret) {
+    const newSecret = normalizeBase32Secret(result.secret);
+    state.officialStatus = "confirmed";
+    state.oldBindingInvalidated = result.old_binding_invalidated === true ? true : null;
+    state.newMethodVerified = result.new_method_verified === true ? true : null;
+    let persisted = false;
+    let saveErrorMessage = "";
+    if (!newSecret) {
+      saveErrorMessage = "新生成的 2FA 密钥格式不正确";
+    } else {
+      try {
+        persisted = await saveStoredLoginCredentials(job.email, {
+          password: job.password,
+          totpSecret: newSecret,
+          proxyUrl: job.proxyUrl,
+        });
+        if (!persisted) saveErrorMessage = "当前系统不支持持久 Windows DPAPI 加密存储";
+      } catch (error) {
+        persisted = false;
+        saveErrorMessage = error?.message || "Windows DPAPI 加密保存失败";
+      }
+    }
+
+    if (!persisted) {
+      if (newSecret) pendingLocalRotationSecrets.set(job.id, newSecret);
+      job.totpSecret = "";
+      state.localStatus = "pending";
+      state.phase = "official_changed_local_pending";
+      state.ownerActionRequired = true;
+      state.lastErrorCategory = "local_save_failed";
+      state.localSaveError = saveErrorMessage;
+      state.lastErrorMessage = "官方已更换，但本地加密保存失败；已停用旧资料，请重试本地保存，不要重复更换官方密钥。";
+      appendRotationEvent(state, {
+        phase: "official_changed_local_pending",
+        result: "local_save_failed",
+        errorCategory: "local_save_failed",
+        note: "官方已更换，本地 DPAPI 保存失败，已保留私有结果文件",
+      });
+      appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 官方已更换但本地保存失败，已停用旧资料。\n`);
+      job.prompt = "官方 2FA 已更换，本地待更新";
+      removeResult = false;
+    } else {
+      pendingLocalRotationSecrets.delete(job.id);
+      job.totpSecret = newSecret;
+      job.hasTotpCredential = true;
+      job.totpKnownEnabled = true;
+      state.localStatus = "updated";
+      state.localSaveError = null;
+      removeResult = true;
+      if (isRotationComplete(state)) {
+        state.phase = "completed";
+        state.ownerActionRequired = false;
+        state.lastErrorCategory = null;
+        state.lastErrorMessage = null;
+        state.completedAt = result.activated_at || new Date().toISOString();
+        appendRotationEvent(state, {
+          phase: "completed",
+          result: "completed",
+          note: "已自动完成停用旧绑定、激活新绑定、复核并写入 Windows 加密存储",
+        }, state.completedAt);
+        appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 自动更换完成，新密钥已写入 Windows 加密存储，未写入日志。\n`);
+        job.prompt = "2FA 更换完成，导出原始信息将返回新密钥";
+      } else {
+        state.phase = "pending_verification";
+        state.ownerActionRequired = true;
+        state.lastErrorCategory = "verification_incomplete";
+        state.lastErrorMessage = "新密钥已激活并加密保存，但官方复核未确认全部状态，请核实。";
+        appendRotationEvent(state, {
+          phase: "pending_verification",
+          result: "pending_verification",
+          errorCategory: "verification_incomplete",
+          note: "新密钥已保存，待核实官方最终状态",
+        });
+        job.prompt = "2FA 已更新并保存，官方状态待核实";
+      }
+    }
+  } else if (result?.old_binding_invalidated === true && !result?.activation_succeeded) {
+    job.totpSecret = "";
+    state.officialStatus = "unknown";
+    state.oldBindingInvalidated = true;
+    state.newMethodVerified = false;
+    state.localStatus = "pending";
+    state.phase = "official_unknown";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "enroll_or_activate_incomplete";
+    state.lastErrorMessage = "旧 2FA 绑定已停用，但新绑定未完成激活；已停用旧资料，请核实官方安全设置。";
+    appendRotationEvent(state, {
+      phase: "official_unknown",
+      result: "partial",
+      errorCategory: "enroll_or_activate_incomplete",
+      note: "旧绑定已停用但新绑定未激活，已停用旧资料",
+    });
+    appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 旧绑定已停用但新绑定未激活，标记待核实。\n`);
+    job.prompt = "旧 2FA 已停用，新绑定待核实";
+    removeResult = !result?.secret;
+  } else if (state.lastErrorCategory === "owner_verification_required") {
+    state.phase = "needs_owner_verification";
+    state.officialStatus = "owner_verification_required";
+    state.ownerActionRequired = true;
+    appendRotationEvent(state, {
+      phase: "needs_owner_verification",
+      result: "paused",
+      errorCategory: "owner_verification_required",
+      note: state.lastErrorMessage || "官方要求本人验证，已暂停",
+    });
+    job.prompt = "更换 2FA 需要本人验证，已暂停";
+    removeResult = true;
+  } else if (!state.disableAttempted && result?.disable_attempted !== true && result?.old_binding_invalidated !== true) {
+    state.phase = "canceled";
+    state.officialStatus = "not_started";
+    state.localStatus = "unchanged";
+    state.ownerActionRequired = false;
+    state.lastErrorCategory ||= "failed_before_disable";
+    state.lastErrorMessage ||= signal
+      ? `更换在停用旧 2FA 之前被 ${signal} 中断，官方 2FA 未修改，原密钥仍有效`
+      : `更换在停用旧 2FA 之前未完成（代码 ${code ?? "未知"}），官方 2FA 未修改，原密钥仍有效`;
+    appendRotationEvent(state, {
+      phase: "canceled",
+      result: "failed_before_disable",
+      errorCategory: state.lastErrorCategory,
+      note: state.lastErrorMessage,
+    });
+    appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 停用旧 2FA 前已终止，官方与本地均未更改。\n`);
+    job.prompt = "停用旧 2FA 前已中止，原密钥仍有效";
+    removeResult = true;
+  } else {
+    state.disableAttempted = true;
+    state.phase = "official_unknown";
+    state.officialStatus = "unknown";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory ||= "rotate_failed";
+    state.lastErrorMessage ||= signal
+      ? `2FA 更换进程被 ${signal} 中断，请先核实官方状态`
+      : `2FA 更换未完成（代码 ${code ?? "未知"}），请先核实官方状态`;
+    appendRotationEvent(state, {
+      phase: "official_unknown",
+      result: "failed",
+      errorCategory: state.lastErrorCategory,
+      note: state.lastErrorMessage,
+    });
+    appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 未能完成自动更换，已标记官方结果待核实。\n`);
+    job.prompt = "2FA 自动更换未完成，结果待核实";
+    removeResult = !result?.secret;
+  }
+
+  job.status = job.resultSaved ? "completed" : (job.loginCheckpointAvailable ? "resume_available" : "failed");
+  job.runMode = null;
+  job.queuedMode = null;
+  job.runId = null;
+  if (removeResult) await removePrivateFile(resultPath);
+  touch(job);
+  await saveJobMetadata(job);
+}
+
+function restoreTotpRotateFailure(job, message) {
+  const state = job.totpRotation;
+  if (state) {
+    if (state.disableAttempted) {
+      state.phase = "official_unknown";
+      state.officialStatus = "unknown";
+      state.ownerActionRequired = true;
+      state.lastErrorCategory = "rotate_launch_failed";
+      state.lastErrorMessage = message;
+      appendRotationEvent(state, {
+        phase: "official_unknown",
+        result: "launch_failed",
+        errorCategory: "rotate_launch_failed",
+        note: message,
+      });
+    } else {
+      state.phase = "canceled";
+      state.officialStatus = "not_started";
+      state.localStatus = "unchanged";
+      state.ownerActionRequired = false;
+      state.lastErrorCategory = "rotate_launch_failed";
+      state.lastErrorMessage = `${message}（未发起停用旧 2FA，原密钥仍有效）`;
+      appendRotationEvent(state, {
+        phase: "canceled",
+        result: "launch_failed",
+        errorCategory: "rotate_launch_failed",
+        note: state.lastErrorMessage,
+      });
+    }
+  }
+  job.status = job.resultSaved ? "completed" : (job.loginCheckpointAvailable ? "resume_available" : "failed");
+  job.prompt = state?.disableAttempted ? "2FA 更换中断，官方结果待核实" : "无法启动自动更换 2FA，原密钥未受影响";
+  job.runMode = null;
+  job.queuedMode = null;
+  job.runId = null;
+  job.child?.kill("SIGTERM");
+  job.child = null;
+  touch(job);
+  void saveJobMetadata(job).catch(() => {});
+}
+
+async function handleRotateTotpCancel(job) {
+  const state = job.totpRotation;
+  if (!state || state.phase === "idle") {
+    throw httpError(409, "当前没有进行中的 2FA 更换流程");
+  }
+  if (!CANCELABLE_ROTATION_PHASES.has(state.phase) || state.officialStatus === "confirmed" || state.officialStatus === "unknown") {
+    throw httpError(409, "官方状态已变化或待核实，无法通过取消回滚；请先核实官方状态");
+  }
+  pendingLocalRotationSecrets.delete(job.id);
+  await removePrivateFile(job.totpRotateResultPath);
+  state.phase = "canceled";
+  state.officialStatus = "not_started";
+  state.localStatus = "unchanged";
+  state.ownerActionRequired = false;
+  state.lastErrorCategory = "user_canceled";
+  state.lastErrorMessage = "已在提交官方变更前取消，账号和本地资料均未修改。";
+  state.localSaveError = null;
+  appendRotationEvent(state, {
+    phase: "canceled",
+    result: "canceled",
+    errorCategory: "user_canceled",
+    note: "用户在官方变更前取消，账号与本地资料未修改",
+  });
+  appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 已取消未提交的 2FA 更换，本地资料未修改。\n`);
+  touch(job);
+  await saveJobMetadata(job);
+  return { status: 200, payload: { canceled: true } };
+}
+
+async function handleRotateTotpPause(job, body = {}) {
+  const state = job.totpRotation;
+  if (!state || !ACTIVE_ROTATION_PHASES.has(state.phase)) {
+    throw httpError(409, "当前没有可暂停的 2FA 更换流程");
+  }
+  if (state.officialStatus === "confirmed" && state.localStatus !== "updated") {
+    throw httpError(409, "官方已更换但本地待更新，请直接重试本地保存");
+  }
+  const reason = String(body.reason || "owner_verification");
+  if (reason === "official_unknown") {
+    state.phase = "official_unknown";
+    state.officialStatus = "unknown";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "official_outcome_unknown";
+    state.lastErrorMessage = "操作中断或结果不明确，无法确认官方是否已完成更换；请先在官方安全设置核实，不要盲目重复提交，本工具不承诺自动回滚。";
+  } else if (reason === "safety_blocked") {
+    state.phase = "safety_blocked";
+    state.hasBackupAccess = false;
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "missing_backup_access";
+    state.lastErrorMessage = "无法确认更换后仍可访问账号，已暂停移除唯一验证方式。";
+  } else if (reason === "method_unavailable") {
+    state.phase = "needs_owner_verification";
+    state.officialStatus = "owner_verification_required";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "verification_method_unavailable";
+    state.lastErrorMessage = "现有验证方式不可用，已暂停且不会自动重试；请使用官方恢复入口或无障碍协助申请联系支持。";
+  } else {
+    state.phase = "needs_owner_verification";
+    state.officialStatus = "owner_verification_required";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "owner_verification_required";
+    state.lastErrorMessage = "官方要求本人验证，已保留当前进度并暂停，不会自动反复尝试。";
+  }
+  appendRotationEvent(state, {
+    phase: state.phase,
+    result: "paused",
+    errorCategory: state.lastErrorCategory,
+    note: state.lastErrorMessage,
+  });
+  appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 已暂停：${state.lastErrorCategory}。\n`);
+  touch(job);
+  await saveJobMetadata(job);
+  return { status: 200, payload: { paused: true } };
+}
+
+async function handleRotateTotpResume(job, body = {}) {
+  const state = job.totpRotation;
+  if (!state) throw httpError(409, "当前没有待恢复的 2FA 更换进度");
+  if (state.phase === "official_changed_local_pending") {
+    throw httpError(409, "官方已更换，无需重新操作官方界面；请直接重试本地保存");
+  }
+  if (state.phase === "safety_blocked") {
+    if (body.hasBackupAccess !== true) {
+      throw httpError(400, "请先确认仍可通过其他验证或恢复方式访问账号");
+    }
+    state.hasBackupAccess = true;
+    if (typeof body.backupAccessMethod === "string") {
+      state.backupAccessMethod = body.backupAccessMethod.trim().slice(0, 64);
+    }
+  } else if (state.phase !== "needs_owner_verification") {
+    throw httpError(409, "当前状态不支持直接继续，请先核实官方状态");
+  }
+  state.phase = "in_progress";
+  state.officialStatus = "pending";
+  state.ownerActionRequired = true;
+  state.lastErrorCategory = null;
+  state.lastErrorMessage = null;
+  appendRotationEvent(state, {
+    phase: "in_progress",
+    result: "resumed",
+    note: "本人已处理暂停事项，继续官方更换与核实流程",
+  });
+  appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 已从暂停阶段恢复进度。\n`);
+  touch(job);
+  await saveJobMetadata(job);
+  return { status: 200, payload: { resumed: true } };
+}
+
+async function handleRotateTotpComplete(job, body = {}) {
+  const state = job.totpRotation;
+  if (!state || state.phase === "idle" || state.phase === "canceled") {
+    throw httpError(409, "请先确认并开始 2FA 更换流程");
+  }
+  if (state.phase === "safety_blocked") {
+    throw httpError(409, "尚未确认备用验证方式，不能继续提交更换结果");
+  }
+  if (state.phase === "completed" && isRotationComplete(state)) {
+    return { status: 200, payload: { duplicatePrevented: true, saved: true } };
+  }
+
+  const retryLocalSave = body.retryLocalSave === true && state.phase === "official_changed_local_pending";
+  if (!retryLocalSave) {
+    if (body.officialConfirmed !== true) {
+      state.officialStatus = "unknown";
+      state.phase = "official_unknown";
+      state.ownerActionRequired = true;
+      state.lastErrorCategory = "official_not_confirmed";
+      state.lastErrorMessage = "官方变更尚未确认，已标记「官方结果待核实」，未覆盖本地资料，也不会显示更换完成。";
+      appendRotationEvent(state, {
+        phase: "official_unknown",
+        result: "unconfirmed",
+        errorCategory: "official_not_confirmed",
+        note: "未确认官方侧已完成变更，拒绝覆盖本地资料",
+      });
+      appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 官方结果未确认，保留本地资料并标记待核实。\n`);
+      touch(job);
+      await saveJobMetadata(job);
+      return { status: 200, payload: { saved: false, officialConfirmed: false } };
+    }
+    state.officialStatus = "confirmed";
+    if (typeof body.oldBindingInvalidated === "boolean") state.oldBindingInvalidated = body.oldBindingInvalidated;
+    if (typeof body.newMethodVerified === "boolean") state.newMethodVerified = body.newMethodVerified;
+  }
+
+  const rawNewSecret = typeof body.newTotpSecret === "string" ? body.newTotpSecret.trim() : "";
+  const hasNewSecretInput = rawNewSecret.length > 0;
+  let candidateSecret = "";
+  if (hasNewSecretInput) {
+    candidateSecret = normalizeBase32Secret(rawNewSecret);
+    if (!candidateSecret) {
+      throw httpError(400, "新 2FA 密钥格式错误，只能包含 Base32 字符（A-Z 和 2-7，16 到 128 位）");
+    }
+    const matchesFingerprint = matchesSecretFingerprint(candidateSecret, state.oldSecretFingerprint);
+    const matchesActiveOld = Boolean(
+      state.localStatus !== "updated"
+      && job.totpSecret
+      && normalizeBase32Secret(job.totpSecret) === candidateSecret,
+    );
+    if (matchesFingerprint || matchesActiveOld) {
+      appendRotationEvent(state, {
+        phase: state.phase,
+        result: "rejected",
+        errorCategory: "reused_old_secret",
+        note: "拒绝保存与旧密钥相同的验证器密钥",
+      });
+      await saveJobMetadata(job);
+      throw httpError(400, "新密钥与已泄露的旧密钥相同，请使用官方新生成的密钥");
+    }
+  } else if (retryLocalSave && pendingLocalRotationSecrets.has(job.id)) {
+    candidateSecret = pendingLocalRotationSecrets.get(job.id);
+  } else if (retryLocalSave && job.totpRotateResultPath) {
+    try {
+      const savedRotate = JSON.parse(await fs.readFile(job.totpRotateResultPath, "utf8"));
+      if (savedRotate?.official_confirmed === true && savedRotate?.secret) {
+        candidateSecret = normalizeBase32Secret(savedRotate.secret);
+      }
+    } catch {}
+  }
+
+  if (state.localStatus !== "updated") {
+    if (!candidateSecret) {
+      job.totpSecret = "";
+      state.localStatus = "pending";
+      state.phase = "official_changed_local_pending";
+      state.ownerActionRequired = true;
+      state.lastErrorCategory = "local_secret_missing";
+      state.lastErrorMessage = "官方已确认更换，但尚未录入新密钥以更新本地加密存储。已停用旧资料自动登录，请录入新密钥，不要重复更换官方密钥。";
+      appendRotationEvent(state, {
+        phase: "official_changed_local_pending",
+        result: "local_pending",
+        errorCategory: "local_secret_missing",
+        note: "官方已确认更换，等待录入新密钥更新本地加密存储",
+      });
+      appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 官方已更换，本地待更新，已停用旧资料。\n`);
+      touch(job);
+      await saveJobMetadata(job);
+      return { status: 200, payload: { saved: false, localPending: true } };
+    }
+
+    let persisted = false;
+    let saveErrorMessage = "";
+    try {
+      persisted = await saveStoredLoginCredentials(job.email, {
+        password: job.password,
+        totpSecret: candidateSecret,
+        proxyUrl: job.proxyUrl,
+      });
+      if (!persisted) saveErrorMessage = "当前系统不支持持久 Windows DPAPI 加密存储";
+    } catch (error) {
+      persisted = false;
+      saveErrorMessage = error?.message || "本地 Windows DPAPI 加密存储写入失败";
+    }
+
+    if (!persisted) {
+      pendingLocalRotationSecrets.set(job.id, candidateSecret);
+      job.totpSecret = "";
+      state.localStatus = "pending";
+      state.phase = "official_changed_local_pending";
+      state.ownerActionRequired = true;
+      state.lastErrorCategory = "local_save_failed";
+      state.localSaveError = saveErrorMessage;
+      state.lastErrorMessage = "官方已更换，但 4399 本地加密保存失败。已停用旧资料自动登录，请重试本地保存，不要重复更换官方密钥。";
+      appendRotationEvent(state, {
+        phase: "official_changed_local_pending",
+        result: "local_save_failed",
+        errorCategory: "local_save_failed",
+        note: "官方已更换，本地加密存储写入失败，已停用旧资料",
+      });
+      appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 官方已更换但本地保存失败：local_save_failed，已停用旧资料。\n`);
+      touch(job);
+      await saveJobMetadata(job);
+      return { status: 200, payload: { saved: false, localPending: true, localSaveError: saveErrorMessage } };
+    }
+
+    pendingLocalRotationSecrets.delete(job.id);
+    await removePrivateFile(job.totpRotateResultPath);
+    job.totpSecret = candidateSecret;
+    job.hasTotpCredential = true;
+    job.totpKnownEnabled = true;
+    state.localStatus = "updated";
+    state.localSaveError = null;
+  }
+
+  if (isRotationComplete(state)) {
+    state.phase = "completed";
+    state.ownerActionRequired = false;
+    state.lastErrorCategory = null;
+    state.lastErrorMessage = null;
+    state.completedAt = new Date().toISOString();
+    appendRotationEvent(state, {
+      phase: "completed",
+      result: "completed",
+      note: "官方已确认变更、旧绑定已失效、新方式可用且本地加密存储已更新",
+    }, state.completedAt);
+    appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 更换完成：官方与本地均已核实，密钥未写入日志。\n`);
+  } else {
+    state.phase = "pending_verification";
+    state.ownerActionRequired = true;
+    state.lastErrorCategory = "verification_incomplete";
+    state.lastErrorMessage = "本地加密存储已更新，但仍需完成官方侧核实项（旧绑定失效与新方式可用），证据齐全后才会显示「更换完成」。";
+    appendRotationEvent(state, {
+      phase: "pending_verification",
+      result: "pending_verification",
+      errorCategory: "verification_incomplete",
+      note: "尚有核实项未确认，暂不标记更换完成",
+    });
+    appendJobLog(job, `[2fa-rotate] (${state.maskedEmail}) 本地已更新，但仍有官方核实项待确认。\n`);
+  }
+  touch(job);
+  await saveJobMetadata(job);
+  return { status: 200, payload: { saved: true, completed: state.phase === "completed" } };
+}
+
 function canAddPassword(job) {
+  if (job.autoRepairBlocked || job.securityCheckRequired) return false;
   if (job.password || job.hasPasswordCredential) return false;
   if (job.status === "completed" && job.resultSaved) return true;
   return Boolean(job.loginCheckpointAvailable)
@@ -3055,15 +3910,21 @@ function failJob(job, message) {
   if (isTerminalStatus(job.status)) return;
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
+  if (isEmailRequiredError(message)) {
+    markEmailRequired(job, message);
+    return;
+  }
   job.status = "failed";
   job.prompt = "流程失败";
   job.lastError = message;
-  if (isPermanentAccountFailure(message)) markAutoRepairBlocked(job, message);
+  if (accountRestriction(message)) markAutoRepairBlocked(job, message);
+  recordFailure(job, message);
   touch(job);
   void saveJobMetadata(job).catch(() => {});
 }
 
 function beginAuthorizationAutomationAttempt(job, source) {
+  recordEvent(job, source === "sub2api_monitor" ? "automatic" : source === "refresh_fallback" ? "fallback" : "manual");
   job.authAutomationAttempt = {
     source,
     startedAt: new Date().toISOString(),
@@ -3119,18 +3980,40 @@ function clearAutoRepairBlock(job) {
 
 function markAutoRepairBlocked(job, reason) {
   job.autoRepairBlocked = true;
-  job.autoRepairBlockedReason = String(reason || "账号已被永久停用").slice(0, 500);
+  job.autoRepairBlockedReason = String(reason || "账号已受限").slice(0, 500);
   job.autoRepairBlockedAt = new Date().toISOString();
   job.autoRepairLastError = job.autoRepairBlockedReason;
   job.autoRepairPendingAccountIds = [];
   job.autoRepairPendingBackend = null;
   job.autoRepairOperation = null;
-  appendJobLog(job, "[monitor] 已确认账号被封禁、删除或永久停用，后续号池巡检将直接跳过。\n");
+  appendJobLog(job, "[monitor] 已记录账号停用、暂停或删除，停止重复登录。\n");
 }
 
-function isPermanentAccountFailure(message) {
+function accountRestriction(message) {
   const text = String(message || "");
-  return /(?:account|user)_(?:deactivated|deleted|suspended|disabled)|(?:your|this) account (?:has been|is) (?:deleted|deactivated|suspended|disabled)|account has been (?:deleted|deactivated|suspended|disabled)|deleted or deactivated|do not have an account because it has been deleted/i.test(text);
+  if (/deleted or deactivated|deactivated or deleted/i.test(text)) return "已停用或删除";
+  const code = text.match(/\b(?:account|user)_(deactivated|deleted|suspended|disabled)\b/i)?.[1]
+    || text.match(/\b(?:your account is|this account is|account has been|do not have an account because it has been) (deactivated|deleted|suspended|disabled)\b/i)?.[1];
+  return { deactivated: "已停用", disabled: "已停用", suspended: "已暂停", deleted: "已删除" }[code?.toLowerCase()];
+}
+
+function isEmailRequiredError(message) {
+  return /CODEX_AUTH_LOGIN_REQUIRED/i.test(String(message || ""));
+}
+
+function markEmailRequired(job, message) {
+  if (job.status === "email_required") return;
+  stopMailPolling(job);
+  releaseSmsNumber(job, "idle");
+  job.status = "email_required";
+  job.prompt = "需要输入邮箱后重新登录";
+  recordEvent(job, "expired");
+  job.lastError = String(message || "Codex 授权返回登录页，需要重新输入邮箱");
+  job.currentPhone = null;
+  job.phoneError = null;
+  job.restartRequired = false;
+  touch(job);
+  void saveJobMetadata(job).catch(() => {});
 }
 
 function requireStage(job, expected) {
@@ -3150,8 +4033,10 @@ function recordJobOperation(job, type, at = new Date().toISOString()) {
 
 function sanitizeLog(text) {
   return String(text)
-    .replace(/([?&](?:code|token|state|csrf|nonce|otp|login_hint|code_challenge)=)[^&\s]+/gi, "$1<redacted>")
-    .replace(/(access_token|refresh_token|id_token|password|totp_secret|2fa_key)\s*[=:]\s*[^\s,}]+/gi, "$1=<redacted>");
+    .replace(/otpauth:\/\/\S+/gi, "<已隐藏验证器地址>")
+    .replace(/("(?:secret|otpauth_uri|access_token|refresh_token|id_token|password|totp_secret|session_id)"\s*:\s*")[^"]*"/gi, '$1<redacted>"')
+    .replace(/([?&](?:code|token|state|csrf|nonce|otp|login_hint|code_challenge|secret)=)[^&\s]+/gi, "$1<redacted>")
+    .replace(/(access_token|refresh_token|id_token|password|totp_secret|2fa_key|cookie)\s*[=:]\s*[^\s,}]+/gi, "$1=<redacted>");
 }
 
 function isActive(status) {
@@ -3171,7 +4056,7 @@ function getQueuePosition(job) {
 }
 
 function isTerminalStatus(status) {
-  return ["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(status);
+  return ["completed", "failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(status);
 }
 
 function uniqueByJson(items) {
@@ -3236,6 +4121,7 @@ async function deleteJobsByEmail(email) {
     job.child?.kill("SIGTERM");
     job.child = null;
     directories.add(path.dirname(job.outputPath));
+    pendingLocalRotationSecrets.delete(job.id);
     jobs.delete(job.id);
   });
   await Promise.allSettled(matching.map((job) => job.metadataWritePromise).filter(Boolean));
@@ -3268,6 +4154,7 @@ async function syncCompletedOutputs(force = false) {
       const outputPath = path.join(outputDir, "sub2api-import-oauth.json");
       const checkpointPath = path.join(outputDir, LOGIN_CHECKPOINT_FILENAME);
       const totpResultPath = path.join(outputDir, TOTP_SETUP_RESULT_FILENAME);
+      const totpRotateResultPath = path.join(outputDir, TOTP_ROTATE_RESULT_FILENAME);
       const passwordAddResultPath = path.join(outputDir, PASSWORD_ADD_RESULT_FILENAME);
       let metadata = {};
       try {
@@ -3297,9 +4184,20 @@ async function syncCompletedOutputs(force = false) {
         });
         storedCredentials = totpRecovery.credentials;
         const restoredOperation = restoredOutputOperationState(metadata, completedAt, totpRecovery, passwordRecovery);
+        const rotateRecovery = await recoverRotatedTotpCredential({
+          email,
+          resultPath: totpRotateResultPath,
+          credentials: storedCredentials,
+          rotation: restoreRotationFromDisk(metadata.totp_rotation, email),
+          wasRunningRotate: metadata.status === "totp_starting" || metadata.queued_mode === "totp_rotate",
+        });
+        storedCredentials = rotateRecovery.credentials;
+        const restoredRotation = rotateRecovery.rotation;
+        if (isOldSecretBlocked(restoredRotation)) storedCredentials = { ...storedCredentials, totpSecret: "" };
         jobs.set(entry.name, {
           id: entry.name,
           email,
+          localPlan: planFromExport(data, email),
           status: restoredOperation.status,
           prompt: restoredOperation.prompt,
           createdAt: metadata.created_at || completedAt,
@@ -3310,6 +4208,7 @@ async function syncCompletedOutputs(force = false) {
           outputPath,
           checkpointPath,
           totpResultPath,
+          totpRotateResultPath,
           passwordAddResultPath,
           logs: restoredOperation.log,
           lastError: restoredOperation.lastError,
@@ -3337,6 +4236,7 @@ async function syncCompletedOutputs(force = false) {
           runMode: null,
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
+          totpRotation: restoredRotation,
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           totpSetupError: restoredOperation.totpSetupError,
@@ -3376,6 +4276,16 @@ async function syncCompletedOutputs(force = false) {
         const restoredStatus = passwordRecovery.recovered || totpRecovery.recovered
           ? "resume_available"
           : isTerminalStatus(savedStatus) ? savedStatus : "resume_available";
+        const rotateRecovery = await recoverRotatedTotpCredential({
+          email,
+          resultPath: totpRotateResultPath,
+          credentials: storedCredentials,
+          rotation: restoreRotationFromDisk(metadata.totp_rotation, email),
+          wasRunningRotate: savedStatus === "totp_starting" || metadata.queued_mode === "totp_rotate",
+        });
+        storedCredentials = rotateRecovery.credentials;
+        const restoredRotation = rotateRecovery.rotation;
+        if (isOldSecretBlocked(restoredRotation)) storedCredentials = { ...storedCredentials, totpSecret: "" };
         jobs.set(entry.name, {
           id: entry.name,
           email,
@@ -3395,6 +4305,7 @@ async function syncCompletedOutputs(force = false) {
           outputPath,
           checkpointPath,
           totpResultPath,
+          totpRotateResultPath,
           passwordAddResultPath,
           logs: totpRecovery.recovered
             ? "[restore] 已从中断的 2FA 设置流程恢复并安全保存密钥。\n"
@@ -3430,6 +4341,7 @@ async function syncCompletedOutputs(force = false) {
           runMode: null,
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
+          totpRotation: restoredRotation,
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           totpSetupError: totpRecovery.error || null,
@@ -3447,7 +4359,7 @@ async function syncCompletedOutputs(force = false) {
           !metadata.email
           || !isEmail(metadata.email)
         ) return;
-        const storedCredentials = await loadStoredLoginCredentials(metadata.email);
+        let storedCredentials = await loadStoredLoginCredentials(metadata.email);
         const mailApiUrl = validateMailApiUrl(metadata.mail_api_url) ? metadata.mail_api_url : null;
         const restoredAt = metadata.updated_at || new Date().toISOString();
         const missingStoredCredentials = restoredMissingCredentials(metadata, storedCredentials);
@@ -3455,14 +4367,31 @@ async function syncCompletedOutputs(force = false) {
         const savedStatus = String(metadata.status || "");
         const restartable = ["queued", "starting"].includes(savedStatus);
         const interrupted = Boolean(savedStatus) && !isTerminalStatus(savedStatus) && !restartable;
-        const restoredStatus = storedCredentialsMissing && restartable
+        const restoredBaseStatus = storedCredentialsMissing && restartable
           ? "reauth_required"
           : restartable
             ? "queued"
             : interrupted || !savedStatus
               ? "failed"
               : savedStatus;
-        const restoredPrompt = storedCredentialsMissing && restartable
+        const restoredStatus = restoredBaseStatus === "failed" && isEmailRequiredError(metadata.last_error)
+          ? "email_required"
+          : restoredBaseStatus;
+        const rotateRecovery = await recoverRotatedTotpCredential({
+          email: metadata.email,
+          resultPath: totpRotateResultPath,
+          credentials: storedCredentials,
+          rotation: restoreRotationFromDisk(metadata.totp_rotation, metadata.email),
+          wasRunningRotate: savedStatus === "totp_starting" || metadata.queued_mode === "totp_rotate",
+        });
+        storedCredentials = rotateRecovery.credentials;
+        const restoredRotation = rotateRecovery.rotation;
+        if (isOldSecretBlocked(restoredRotation)) {
+          storedCredentials.totpSecret = "";
+        }
+        const restoredPrompt = restoredStatus === "email_required"
+          ? "需要输入邮箱后重新登录"
+          : storedCredentialsMissing && restartable
           ? "登录资料需要重新确认"
           : restartable
             ? "服务重启后已恢复，等待任务槽位"
@@ -3487,6 +4416,7 @@ async function syncCompletedOutputs(force = false) {
           outputPath,
           checkpointPath,
           totpResultPath,
+          totpRotateResultPath,
           passwordAddResultPath,
           logs: storedCredentialsMissing && restartable
             ? `[restore] 系统安全凭据存储中无法恢复${missingStoredCredentials.join("、")}，已停止自动启动。\n`
@@ -3525,6 +4455,7 @@ async function syncCompletedOutputs(force = false) {
             : "正在建立登录会话",
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
+          totpRotation: restoredRotation,
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           passwordAddError: metadata.password_add_error || null,
@@ -3542,6 +4473,120 @@ async function syncCompletedOutputs(force = false) {
     outputSyncPromise = null;
   });
   return outputSyncPromise;
+}
+
+async function recoverRotatedTotpCredential({ email, resultPath, credentials, rotation, wasRunningRotate = false }) {
+  let result = null;
+  try {
+    result = JSON.parse(await fs.readFile(resultPath, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      const nextRotation = rotation || createInitialRotationState({ email, simplifiedConfirm: true });
+      nextRotation.phase = "official_unknown";
+      nextRotation.officialStatus = "unknown";
+      nextRotation.ownerActionRequired = true;
+      nextRotation.lastErrorCategory = "rotate_result_unreadable";
+      nextRotation.lastErrorMessage = "服务重启后无法读取 2FA 更换恢复文件，请先核实官方状态";
+      return { credentials: { ...credentials, totpSecret: "" }, rotation: nextRotation };
+    }
+  }
+
+  if (result?.official_confirmed === true && result?.secret) {
+    const nextRotation = rotation || createInitialRotationState({ email, simplifiedConfirm: true });
+    nextRotation.officialStatus = "confirmed";
+    nextRotation.oldBindingInvalidated = result.old_binding_invalidated === true ? true : null;
+    nextRotation.newMethodVerified = result.new_method_verified === true ? true : null;
+    nextRotation.disableAttempted = true;
+    try {
+      const secret = normalizeTotpSecret(result.secret);
+      const nextCredentials = { ...credentials, totpSecret: secret };
+      const persisted = await saveStoredLoginCredentials(email, nextCredentials);
+      if (!persisted) {
+        nextRotation.localStatus = "pending";
+        nextRotation.phase = "official_changed_local_pending";
+        nextRotation.ownerActionRequired = true;
+        nextRotation.lastErrorCategory = "local_save_failed";
+        nextRotation.localSaveError = "当前系统不支持持久 Windows DPAPI 加密存储";
+        nextRotation.lastErrorMessage = "服务重启后已保留恢复文件，本地加密保存仍待更新，请勿重复更换官方密钥。";
+        return { credentials: { ...credentials, totpSecret: "" }, rotation: nextRotation };
+      }
+      await removePrivateFile(resultPath);
+      nextRotation.localStatus = "updated";
+      nextRotation.localSaveError = null;
+      if (isRotationComplete(nextRotation)) {
+        nextRotation.phase = "completed";
+        nextRotation.ownerActionRequired = false;
+        nextRotation.lastErrorCategory = null;
+        nextRotation.lastErrorMessage = null;
+        nextRotation.completedAt = result.activated_at || new Date().toISOString();
+      } else {
+        nextRotation.phase = "pending_verification";
+        nextRotation.ownerActionRequired = true;
+      }
+      appendRotationEvent(nextRotation, {
+        phase: nextRotation.phase,
+        result: "recovered",
+        note: "服务重启后已自动从私有恢复文件完成 Windows 加密保存",
+      });
+      return { credentials: nextCredentials, rotation: nextRotation };
+    } catch (error) {
+      nextRotation.localStatus = "pending";
+      nextRotation.phase = "official_changed_local_pending";
+      nextRotation.ownerActionRequired = true;
+      nextRotation.lastErrorCategory = "local_save_failed";
+      nextRotation.localSaveError = error?.message || "Windows DPAPI 恢复保存失败";
+      nextRotation.lastErrorMessage = "官方已更换，服务重启后重试本地加密保存仍失败；已停用旧资料，请重试本地保存，不要重复更换官方密钥。";
+      return { credentials: { ...credentials, totpSecret: "" }, rotation: nextRotation };
+    }
+  }
+
+  if (result?.old_binding_invalidated === true && !result?.activation_succeeded) {
+    const nextRotation = rotation || createInitialRotationState({ email, simplifiedConfirm: true });
+    nextRotation.disableAttempted = true;
+    nextRotation.officialStatus = "unknown";
+    nextRotation.oldBindingInvalidated = true;
+    nextRotation.newMethodVerified = false;
+    nextRotation.localStatus = "pending";
+    nextRotation.phase = "official_unknown";
+    nextRotation.ownerActionRequired = true;
+    nextRotation.lastErrorCategory = "enroll_or_activate_incomplete";
+    nextRotation.lastErrorMessage = "服务重启时旧 2FA 已停用但新绑定未激活，已停用旧资料，请核实官方安全设置。";
+    return { credentials: { ...credentials, totpSecret: "" }, rotation: nextRotation };
+  }
+
+  if (wasRunningRotate && rotation?.phase === "in_progress") {
+    if (rotation.disableAttempted || result?.disable_attempted === true) {
+      rotation.disableAttempted = true;
+      rotation.phase = "official_unknown";
+      rotation.officialStatus = "unknown";
+      rotation.ownerActionRequired = true;
+      rotation.lastErrorCategory = "interrupted_after_disable";
+      rotation.lastErrorMessage = "服务重启中断了 2FA 更换，已停用旧资料，请先核实官方状态";
+      appendRotationEvent(rotation, {
+        phase: "official_unknown",
+        result: "interrupted",
+        errorCategory: "interrupted_after_disable",
+        note: "服务重启中断于停用旧绑定之后，标记官方结果待核实",
+      });
+      return { credentials: { ...credentials, totpSecret: "" }, rotation };
+    }
+    rotation.phase = "canceled";
+    rotation.officialStatus = "not_started";
+    rotation.localStatus = "unchanged";
+    rotation.ownerActionRequired = false;
+    rotation.lastErrorCategory = "interrupted_before_disable";
+    rotation.lastErrorMessage = "服务重启中断于停用旧 2FA 之前，官方与本地均未更改，原密钥仍有效";
+    appendRotationEvent(rotation, {
+      phase: "canceled",
+      result: "interrupted_before_disable",
+      errorCategory: "interrupted_before_disable",
+      note: "停用旧绑定前服务重启，原密钥仍有效",
+    });
+    await removePrivateFile(resultPath);
+    return { credentials, rotation };
+  }
+
+  return { credentials, rotation };
 }
 
 async function recoverActivatedTotpCredential({ email, resultPath, credentials }) {
@@ -3619,9 +4664,12 @@ async function recoverAddedPasswordCredential({ email, resultPath, credentials }
 function restoredOutputOperationState(metadata, completedAt, totpRecovery, passwordRecovery) {
   const savedStatus = String(metadata.status || "");
   const interrupted = savedStatus && !isTerminalStatus(savedStatus);
-  const status = !savedStatus || savedStatus === "completed"
+  const baseStatus = !savedStatus || savedStatus === "completed"
     ? "completed"
     : interrupted ? "failed" : savedStatus;
+  const status = baseStatus === "failed" && isEmailRequiredError(metadata.last_error)
+    ? "email_required"
+    : baseStatus;
   if (passwordRecovery.recovered) {
     return {
       status: "completed",
@@ -3684,7 +4732,9 @@ function restoredOutputOperationState(metadata, completedAt, totpRecovery, passw
   }
   return {
     status,
-    prompt: metadata.prompt || (status === "completed"
+    prompt: status === "email_required"
+      ? "需要输入邮箱后重新登录"
+      : metadata.prompt || (status === "completed"
       ? "已从本地输出目录恢复，可以下载导入文件"
       : "旧授权文件仍可下载，已恢复最近一次操作状态"),
     lastError: metadata.last_error || null,
@@ -3793,6 +4843,7 @@ function restoredAutoRepairState(metadata = {}) {
     ? metadata.auto_repair_pending_account_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
     : [];
   return {
+    audit: metadata.audit || {},
     lastAuthAutomated: metadata.last_auth_automated === true,
     lastAuthAutomationReason: String(metadata.last_auth_automation_reason || "旧任务没有自动化参与记录"),
     lastAuthAutomatedAt: metadata.last_auth_automated_at || null,
@@ -4237,6 +5288,12 @@ function escapeRegExp(value) {
 }
 
 async function updateJobCredentials(job, credentials, options = {}) {
+  if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
+    throw httpError(409, "该账号正在自动更换 2FA，请等待完成后再更新账号资料");
+  }
+  if (isOldSecretBlocked(job.totpRotation)) {
+    throw httpError(409, `${job.email}：${rotationBlockMessage(job.totpRotation)}`);
+  }
   if (credentials.preserveExistingCredentials) await reloadMissingJobCredentials(job);
   const normalized = credentials.preserveExistingCredentials
     ? normalizeLoginCredentials({
@@ -4279,6 +5336,12 @@ async function updateJobCredentials(job, credentials, options = {}) {
 }
 
 async function updateJobProxy(job, proxyUrl) {
+  if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
+    throw httpError(409, "该账号正在自动更换 2FA，请等待完成后再更新代理");
+  }
+  if (isOldSecretBlocked(job.totpRotation)) {
+    throw httpError(409, `${job.email}：${rotationBlockMessage(job.totpRotation)}`);
+  }
   if (job.proxyUrl === proxyUrl) return;
   job.proxyUrl = proxyUrl;
   await saveStoredLoginCredentials(job.email, job);
@@ -4333,6 +5396,7 @@ async function saveJobMetadata(job) {
         created_at: job.createdAt,
         last_operation_at: job.lastOperationAt || job.createdAt,
         last_operation_type: job.lastOperationType || "initial_authorization",
+        audit: job.audit,
         login_mode: job.loginMode || null,
         mail_api_url: job.mailApiUrl || null,
         mail_request_body: job.mailRequestBody || null,
@@ -4340,6 +5404,7 @@ async function saveJobMetadata(job) {
         has_password: Boolean(job.password || job.hasPasswordCredential),
         has_totp_key: Boolean(job.totpSecret || job.hasTotpCredential),
         totp_known_enabled: Boolean(job.totpKnownEnabled || job.totpSecret || job.hasTotpCredential),
+        totp_rotation: serializeRotationForDisk(job.totpRotation),
         password_add_error: job.passwordAddError || null,
         password_added_at: job.passwordAddedAt || null,
         login_checkpoint_available: Boolean(job.loginCheckpointAvailable),

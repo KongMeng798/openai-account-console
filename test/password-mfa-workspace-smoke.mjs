@@ -164,6 +164,25 @@ try {
   assert.equal(setupResult.secret, "NB2W45DFOIZAQWER");
   assert.equal(setupResult.activation_mode, "automatic");
   assert.equal(setupResult.activation_succeeded, true);
+
+  const switchedPasswordLogin = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email", "email-defaulted-password@example.com",
+    "--chatgpt-base", baseUrl,
+    "--auth-base", baseUrl,
+    "--output-mode", "sub2api",
+    "--sub2api-out", outputPath,
+    "--checkpoint", checkpointPath,
+    "--verbose",
+  ], {
+    CHATGPT_LOGIN_PASSWORD: "local-test-password",
+    CHATGPT_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+  });
+
+  assert.equal(switchedPasswordLogin.code, 0, processFailure(switchedPasswordLogin));
+  assert.match(switchedPasswordLogin.output, /switching to password login page/);
+  assert.match(switchedPasswordLogin.output, /\[ok\] Password accepted/);
+  assert.doesNotMatch(switchedPasswordLogin.output, /Email OTP page reached/);
   console.log("password/email OTP + 2FA workspace smoke tests passed");
 } catch (error) {
   error.message = `${error.message}\nMock server output:\n${serverLogs}`;

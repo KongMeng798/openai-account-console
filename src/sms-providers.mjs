@@ -21,7 +21,9 @@ export const SMS_PROVIDER_DEFINITIONS = [
       { key: "apiKey", label: "API Key", type: "password", placeholder: "输入 SMSBower API Key" },
       { key: "service", label: "服务代码", type: "hidden", defaultValue: "dr" },
       { key: "country", label: "国家与价格", type: "price-select", defaultValue: "1001", summaryKey: "countryLabel" },
-      { key: "maxPrice", label: "最高价格", type: "hidden", required: false },
+      { key: "minPrice", label: "最低价格 (minPrice)", type: "text", required: false, placeholder: "留空不限，选档位自动填充" },
+      { key: "maxPrice", label: "最高价格 (maxPrice)", type: "text", required: false, placeholder: "留空不限，选档位自动填充" },
+      { key: "providerIds", label: "供应商 ID（可选）", type: "text", required: false, placeholder: "逗号分隔，如 3451,3532（留空不限）" },
       { key: "countryLabel", label: "国家名称", type: "hidden", required: false },
     ],
   },
@@ -71,11 +73,26 @@ export function createSmsProvider(providerIdValue, configValue = {}, options = {
     const apiKey = validateApiKey(config.apiKey, "SMSBower");
     const service = String(config.service || "dr").trim().toLowerCase();
     const country = String(config.country || "").trim();
+    const minPrice = String(config.minPrice || "").trim();
     const maxPrice = String(config.maxPrice || "").trim();
+    const providerIds = String(config.providerIds || "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join(",");
     if (!/^[a-z0-9_]{1,32}$/.test(service)) throw new Error("请输入有效的 SMSBower 服务代码");
     if (!/^\d{1,5}$/.test(country)) throw new Error("请输入有效的 SMSBower 国家 ID");
+    if (minPrice && (!/^\d+(?:\.\d{1,6})?$/.test(minPrice) || Number(minPrice) <= 0)) {
+      throw new Error("SMSBower 最低价格格式无效");
+    }
     if (maxPrice && (!/^\d+(?:\.\d{1,6})?$/.test(maxPrice) || Number(maxPrice) <= 0)) {
-      throw new Error("请重新查询 SMSBower 国家价格");
+      throw new Error("SMSBower 最高价格格式无效");
+    }
+    if (minPrice && maxPrice && Number(minPrice) > Number(maxPrice)) {
+      throw new Error("SMSBower 最低价格不能大于最高价格");
+    }
+    if (providerIds && !/^\d+(?:,\d+)*$/.test(providerIds)) {
+      throw new Error("SMSBower 供应商 ID 须为数字，多个用英文逗号分隔");
     }
     const client = createSmsBowerClient({ apiKey, apiBase: options.smsBowerApiBase, fetchImpl: options.fetchImpl });
     return {
@@ -83,7 +100,7 @@ export function createSmsProvider(providerIdValue, configValue = {}, options = {
       name: "SMSBower",
       apiKey,
       serviceLabel: config.countryLabel || `${service} / ${country}`,
-      getNumber: () => client.getNumber(service, country, maxPrice),
+      getNumber: () => client.getNumber(service, country, { minPrice, maxPrice, providerIds }),
       listNumberOptions: () => client.getPriceOptions(service),
       getSms: (requestId) => client.getSms(requestId),
       markReady: (requestId) => client.markReady(requestId),

@@ -31,9 +31,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import AccountGroups, { indexGroups, loadGroups, moveAccounts, storeGroups } from "./AccountGroups.jsx";
+import { MagpieBar, MagpieRows, useMagpie } from "./Magpie.jsx";
+import { TotpRotationDialog, TotpRotationInlineStatus, rotationButtonLabel } from "./TotpRotation.jsx";
 import "./styles.css";
 
 const POLL_INTERVAL_MS = 900;
+const EMPTY_JOBS = [];
+const EMPTY_PAGINATION = { page: 1, pageSize: 20, total: 0, totalPages: 1 };
 const LUBAN_API_KEY_STORAGE_KEY = "chatgpt-onboarding.luban-api-key";
 const LUBAN_SERVICE_ID_STORAGE_KEY = "chatgpt-onboarding.luban-service-id";
 const SMS_PROVIDER_SETTINGS_KEY = "chatgpt-onboarding.sms-provider-settings-v1";
@@ -57,7 +62,7 @@ const REGION_NAMES = typeof Intl.DisplayNames === "function"
 function App() {
   const [token, setToken] = useState("");
   const [features, setFeatures] = useState({});
-  const [jobs, setJobs] = useState([]);
+  const [jobPage, setJobPage] = useState(null);
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
@@ -68,13 +73,18 @@ function App() {
   const [filterText, setFilterText] = useState("");
   const [filterError, setFilterError] = useState("");
   const [emailFilter, setEmailFilter] = useState([]);
+  const [showAccountGroups, setShowAccountGroups] = useState(false);
+  const [groupAccounts, setGroupAccounts] = useState({ emails: null, error: "" });
+  const [savedGroups, setSavedGroups] = useState(loadGroups);
+  const [groupFilter, setGroupFilter] = useState("all");
+  const [groupDestination, setGroupDestination] = useState("");
+  const [groupSaveError, setGroupSaveError] = useState("");
+  const [groupNotice, setGroupNotice] = useState("");
   const [error, setError] = useState("");
   const [expandedJobId, setExpandedJobId] = useState(null);
   const [selectedJobIds, setSelectedJobIds] = useState(() => new Set());
-  const [jobSelectionIndex, setJobSelectionIndex] = useState([]);
   const [batchAction, setBatchAction] = useState("");
   const [page, setPage] = useState(1);
-  const [pagination, setPagination] = useState({ page: 1, pageSize: 20, total: 0, totalPages: 1 });
   const [stats, setStats] = useState({ active: 0, queued: 0, completed: 0 });
   const [smsSettings, setSmsSettings] = useState(readSmsProviderSettings);
   const [smsSettingsOpen, setSmsSettingsOpen] = useState(false);
@@ -107,6 +117,7 @@ function App() {
     intervalMinutes: 5,
   });
   const [uploadNotice, setUploadNotice] = useState("");
+  const [rotationJob, setRotationJob] = useState(null);
   const [accountProxyUrl, setAccountProxyUrl] = useState(() => readLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY));
 
   useEffect(() => writeLocalJson(SMS_PROVIDER_SETTINGS_KEY, smsSettings), [smsSettings]);
@@ -138,28 +149,74 @@ function App() {
     }).catch((requestError) => setError(requestError.message));
   }, [token]);
 
+  const magpie = useMagpie(features.magpie ? token : null, apiFetch, batchAction === "magpie", (stats.held || []).join(","));
+  const [magpieResult, setMagpieResult] = useState(null);
+  const [excludeFree, setExcludeFree] = useState(false);
+  const excludedEmails = excludeFree && magpie.freeEmails.size ? magpie.freeEmails : null;
+  const groupByEmail = useMemo(() => indexGroups(savedGroups.groups), [savedGroups.groups]);
+  const groupIndex = groupFilter === "all" ? null : groupByEmail;
+  const taskFilters = useMemo(() => {
+    const filters = {};
+    if (magpie.filter === "blocked") filters.blockedOnly = true;
+    if (magpie.filter === "pending") filters.pendingOnly = true;
+    if (emailFilter.length) filters.emails = emailFilter;
+    if (magpie.emails) {
+      const emails = [...magpie.emails].filter((email) => !groupIndex || (groupFilter === "ungrouped"
+        ? !groupIndex.has(email) : `group:${groupIndex.get(email)}` === groupFilter));
+      filters.group = { emails, exclude: false };
+    } else if (groupIndex) {
+      const exclude = groupFilter === "ungrouped";
+      const emails = [...groupIndex].filter(([, name]) => exclude || `group:${name}` === groupFilter).map(([email]) => email);
+      filters.group = { emails, exclude };
+    }
+    if (excludeFree) filters.excludeFree = true;
+    if (excludedEmails) {
+      const { emails = [], exclude = true } = filters.group || {};
+      filters.group = { exclude, emails: exclude ? [...emails, ...excludedEmails] : emails.filter((email) => !excludedEmails.has(email)) };
+    }
+    return filters;
+  }, [emailFilter, groupFilter, groupIndex, magpie.emails, magpie.filter, excludeFree, excludedEmails]);
+  const hasTaskFilters = Object.keys(taskFilters).length > 0;
+  const jobsReady = jobPage?.filters === taskFilters;
+  const jobs = jobsReady ? jobPage.jobs : EMPTY_JOBS;
+  const jobSelectionIndex = jobsReady ? jobPage.selection : EMPTY_JOBS;
+  const pagination = jobsReady ? jobPage.pagination : EMPTY_PAGINATION;
+
   useEffect(() => {
     if (!token) return undefined;
     let stopped = false;
     let timer;
     const poll = async () => {
       try {
-        const data = emailFilter.length
-          ? await apiFetch(token, "/api/jobs/query", {
-              method: "POST",
-              body: JSON.stringify({ page, emails: emailFilter }),
-            })
-          : await apiFetch(token, `/api/jobs?page=${page}`);
-        if (!stopped) {
-          setJobs(data.jobs);
-          setJobSelectionIndex(data.selection || data.jobs);
-          setPagination(data.pagination || { page, pageSize: 20, total: data.jobs.length, totalPages: 1 });
+        const data = showAccountGroups
+          ? await apiFetch(token, "/api/jobs?page=1")
+          : hasTaskFilters
+            ? await apiFetch(token, "/api/jobs/query", {
+                method: "POST",
+                body: JSON.stringify({ page, ...taskFilters }),
+              })
+            : await apiFetch(token, `/api/jobs?page=${page}`);
+        if (!stopped && showAccountGroups) {
+          const emails = [...new Set((data.selection ?? data.jobs).map((job) => job.email.toLowerCase()))];
+          setGroupAccounts({ emails, error: "" });
+          setStats(data.stats || { active: 0, queued: 0, completed: 0 });
+        } else if (!stopped) {
+          setJobPage({
+            filters: taskFilters,
+            jobs: data.jobs,
+            selection: data.selection || data.jobs,
+            pagination: data.pagination || { page, pageSize: 20, total: data.jobs.length, totalPages: 1 },
+          });
           setStats(data.stats || { active: 0, queued: 0, completed: 0 });
           if (data.pagination?.page && data.pagination.page !== page) setPage(data.pagination.page);
           setError("");
         }
       } catch (requestError) {
-        if (!stopped) setError(requestError.message);
+        if (!stopped && showAccountGroups) {
+          setGroupAccounts({ emails: null, error: requestError.message });
+        } else if (!stopped) {
+          setError(requestError.message);
+        }
       } finally {
         if (!stopped) timer = window.setTimeout(poll, POLL_INTERVAL_MS);
       }
@@ -169,7 +226,7 @@ function App() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [token, page, emailFilter]);
+  }, [token, page, taskFilters, hasTaskFilters, showAccountGroups]);
 
   useEffect(() => {
     if (!token || !features.sub2apiMonitor) return undefined;
@@ -205,13 +262,15 @@ function App() {
     () => jobSelectionIndex.filter((job) => selectedJobIds.has(job.id)),
     [jobSelectionIndex, selectedJobIds],
   );
+  const magpieJobs = selectedJobs.filter((job) => !job.isFree && !magpie.freeEmails.has(job.email.toLowerCase())
+    && job.status === "completed" && job.canDownload);
   const downloadableSelectedCount = selectedJobs.filter((job) => job.canDownload).length;
   const allPageSelected = pageJobIds.length > 0 && pageJobIds.every((id) => selectedJobIds.has(id));
   const canDownloadSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
     && downloadableSelectedCount > 0;
   const canReauthorizeSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
-    && selectedJobs.every((job) => job.canRegenerate || job.canRetry);
-  const forceReloginSelectedCount = selectedJobs.filter((job) => job.canForceRelogin).length;
+    && selectedJobs.some((job) => !job.securityCheckRequired && (job.canRegenerate || job.canRetry));
+  const forceReloginSelectedCount = selectedJobs.filter((job) => job.canForceRelogin && !job.securityCheckRequired).length;
   const canForceReloginSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
     && forceReloginSelectedCount > 0;
   const canUploadSelected = selectedJobs.length > 0 && downloadableSelectedCount > 0;
@@ -275,7 +334,12 @@ function App() {
         body: JSON.stringify({ config: settings }),
       });
       setSub2apiGroups(Array.isArray(data.groups) ? data.groups : []);
-      setSub2apiProxies(Array.isArray(data.proxies) ? data.proxies : []);
+      const proxies = Array.isArray(data.proxies) ? data.proxies : [];
+      setSub2apiProxies(proxies);
+      const zoro = proxies.find((proxy) => String(proxy.name || "").trim().toLowerCase() === "zoro");
+      if (zoro) {
+        setSub2apiSettingsDraft((current) => (current.proxyId ? current : { ...current, proxyId: String(zoro.id) }));
+      }
     } catch (requestError) {
       setSub2apiGroups([]);
       setSub2apiProxies([]);
@@ -388,13 +452,14 @@ function App() {
       });
       const options = Array.isArray(data.options) ? data.options : [];
       setSmsNumberOptions(options);
-      const current = resolved.config.maxPrice
-        ? options.find((option) => option.country === resolved.config.country) || options[0]
-        : options[0];
+      const existing = options.find((option) => option.country === resolved.config.country);
+      const current = existing || options[0];
       if (!current) throw new Error("当前没有可购买的国家号码");
+      const keepRange = Boolean(existing && (resolved.config.minPrice || resolved.config.maxPrice));
+      const defaultPrice = String(current.tiers?.[0]?.price ?? current.price);
       updateSmsProviderConfig(resolved.id, {
         country: current.country,
-        maxPrice: String(current.price),
+        ...(keepRange ? {} : { minPrice: defaultPrice, maxPrice: defaultPrice }),
         countryLabel: formatSmsCountryName(current),
       });
     } catch (requestError) {
@@ -432,6 +497,31 @@ function App() {
       setSmsSettingsError(`请填写${missing.label}`);
       return;
     }
+    if (resolved.id === "smsbower") {
+      const minText = String(resolved.config.minPrice || "").trim();
+      const maxText = String(resolved.config.maxPrice || "").trim();
+      if (minText && (!/^\d+(?:\.\d{1,6})?$/.test(minText) || Number(minText) <= 0)) {
+        setSmsSettingsError("最低价格格式无效，请填写正数或留空");
+        return;
+      }
+      if (maxText && (!/^\d+(?:\.\d{1,6})?$/.test(maxText) || Number(maxText) <= 0)) {
+        setSmsSettingsError("最高价格格式无效，请填写正数或留空");
+        return;
+      }
+      if (minText && maxText && Number(minText) > Number(maxText)) {
+        setSmsSettingsError("最低价格不能大于最高价格");
+        return;
+      }
+      const providerIdsText = String(resolved.config.providerIds || "")
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .join(",");
+      if (providerIdsText && !/^\d+(?:,\d+)*$/.test(providerIdsText)) {
+        setSmsSettingsError("供应商 ID 须为数字，多个用英文逗号分隔");
+        return;
+      }
+    }
     if (resolved.id === "custom") {
       const customEntries = inspectCustomSmsEntries(resolved.config.entries);
       if (customEntries.error) {
@@ -445,13 +535,14 @@ function App() {
   }
 
   useEffect(() => {
+    if (!jobsReady) return;
     const valid = new Set(jobSelectionIndex.map((job) => job.id));
     setSelectedJobIds((current) => {
       const next = new Set([...current].filter((id) => valid.has(id)));
       if (next.size === current.size && [...next].every((id) => current.has(id))) return current;
       return next;
     });
-  }, [jobSelectionIndex]);
+  }, [jobsReady, jobSelectionIndex]);
 
   useEffect(() => {
     setExpandedJobId(null);
@@ -467,7 +558,11 @@ function App() {
         body: JSON.stringify({ email: email.trim(), proxyUrl: accountProxyUrl.trim() }),
       });
       setPage(1);
-      if (page === 1) setJobs((current) => mergeJobs([data.job], current).slice(0, 20));
+      if (page === 1 && !hasTaskFilters) {
+        setJobPage((current) => current?.filters === taskFilters && current.pagination.page === 1
+          ? { ...current, jobs: mergeJobs([data.job], current.jobs).slice(0, 20) }
+          : current);
+      }
       setEmail("");
       setError("");
     } catch (requestError) {
@@ -487,7 +582,11 @@ function App() {
         body: JSON.stringify({ text: batchText, proxyUrl: accountProxyUrl.trim() }),
       });
       setPage(1);
-      if (page === 1) setJobs((current) => mergeJobs(data.jobs, current).slice(0, 20));
+      if (page === 1 && !hasTaskFilters) {
+        setJobPage((current) => current?.filters === taskFilters && current.pagination.page === 1
+          ? { ...current, jobs: mergeJobs(data.jobs, current.jobs).slice(0, 20) }
+          : current);
+      }
       setBatchText("");
       setBatchError("");
       setBatchOpen(false);
@@ -499,14 +598,50 @@ function App() {
     }
   }
 
+  function resetTaskScope() {
+    setSelectedJobIds(new Set());
+    setExpandedJobId(null);
+    setPage(1);
+  }
+
+  function changeGroupFilter(value) {
+    setGroupFilter(value);
+    setGroupDestination("");
+    resetTaskScope();
+  }
+
+  function saveAccountGroups(groups) {
+    if (savedGroups.error) return false;
+    try {
+      storeGroups(groups);
+      setSavedGroups({ groups, error: "" });
+      setGroupSaveError("");
+      if (groupFilter !== "all") resetTaskScope();
+      return true;
+    } catch {
+      setGroupSaveError("无法保存分组，请检查浏览器存储后重试。");
+      return false;
+    }
+  }
+
+  function assignSelectedGroup(event) {
+    event.preventDefault();
+    const group = savedGroups.groups.find(({ name }) => name === groupDestination);
+    if (!group || batchAction || !selectedJobs.length || selectedJobs.length !== selectedJobIds.size) return;
+    const emails = [...new Set(selectedJobs.map(({ email }) => email.toLowerCase()))];
+    if (saveAccountGroups(moveAccounts(savedGroups.groups, group.name, emails))) {
+      setGroupNotice(`已将 ${emails.length} 个账号归入「${group.name}」`);
+      setGroupDestination("");
+      setSelectedJobIds(new Set());
+    }
+  }
+
   function applyEmailFilter(event) {
     event.preventDefault();
     try {
       const emails = parseEmailFilter(filterText);
       setEmailFilter(emails);
-      setSelectedJobIds(new Set());
-      setExpandedJobId(null);
-      setPage(1);
+      resetTaskScope();
       setFilterError("");
       setFilterOpen(false);
     } catch (filterParseError) {
@@ -517,9 +652,7 @@ function App() {
   function clearEmailFilter() {
     setEmailFilter([]);
     setFilterText("");
-    setSelectedJobIds(new Set());
-    setExpandedJobId(null);
-    setPage(1);
+    resetTaskScope();
     setFilterError("");
   }
 
@@ -541,6 +674,25 @@ function App() {
       });
       return next;
     });
+  }
+
+  async function importMagpie() {
+    if (!canDownloadSelected || !magpieJobs.length || batchAction) return;
+    const skipped = selectedJobs.length - magpieJobs.length;
+    if (!window.confirm(`将 ${magpieJobs.length} 个账号交给本机 Magpie 续期？${skipped ? `已排除 ${skipped} 个 Free 或未完成的账号。` : ""}仅导入新增或已掉线的账号。原文件和其他工具中的同一份授权可能失效。`)) return;
+    setBatchAction("magpie");
+    setMagpieResult(null);
+    try {
+      const result = await apiFetch(token, "/api/magpie/import", {
+        method: "POST", body: JSON.stringify({ ids: magpieJobs.map((job) => job.id), confirmTransfer: true }),
+      });
+      setMagpieResult(result);
+      setSelectedJobIds(new Set());
+    } catch (err) {
+      setMagpieResult({ error: err.message });
+    } finally {
+      setBatchAction("");
+    }
   }
 
   async function downloadSelected() {
@@ -566,10 +718,11 @@ function App() {
     if (!canReauthorizeSelected || batchAction) return;
     setBatchAction("reauthorize");
     try {
-      await apiFetch(token, "/api/jobs/reauthorize-batch", {
+      const data = await apiFetch(token, "/api/jobs/reauthorize-batch", {
         method: "POST",
         body: JSON.stringify({ ids: [...selectedJobIds], proxyUrl: accountProxyUrl.trim() }),
       });
+      setUploadNotice(`已开始重新授权 ${data.started} 个账号${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedJobIds(new Set());
       setError("");
     } catch (requestError) {
@@ -624,7 +777,7 @@ function App() {
   async function forceReloginSelected() {
     if (!canForceReloginSelected || batchAction) return;
     const skipped = selectedJobIds.size - forceReloginSelectedCount;
-    const message = `确定让选中的 ${forceReloginSelectedCount} 个账号跳过刷新令牌，重新登录并授权吗？${skipped ? `另有 ${skipped} 个进行中账号将自动跳过。` : ""}`;
+    const message = `确定让选中的 ${forceReloginSelectedCount} 个账号跳过刷新令牌，重新登录并授权吗？${skipped ? `另有 ${skipped} 个不符合条件的账号将自动跳过。` : ""}`;
     if (!window.confirm(message)) return;
     setBatchAction("relogin");
     try {
@@ -670,7 +823,7 @@ function App() {
         method: "POST",
         body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
-      setJobs((current) => current.filter((job) => !selectedJobIds.has(job.id)));
+      setJobPage((current) => current && { ...current, jobs: current.jobs.filter((job) => !selectedJobIds.has(job.id)) });
       setSelectedJobIds(new Set());
       setError("");
     } catch (requestError) {
@@ -713,11 +866,30 @@ function App() {
         </div>
       </header>
 
-      <section className="workspace">
+      <nav className="account-group-nav" aria-label="控制台视图">
+        <button type="button" className="secondary-button" aria-pressed={!showAccountGroups} onClick={() => { setGroupSaveError(""); setShowAccountGroups(false); }}>授权任务</button>
+        <button type="button" className="secondary-button" aria-pressed={showAccountGroups} disabled={!token} onClick={() => { setGroupSaveError(""); setShowAccountGroups(true); }}>账号分组</button>
+        {!showAccountGroups && (
+          <div className="account-group-controls">
+            <label htmlFor="task-group-filter">分组</label>
+            <select id="task-group-filter" value={groupFilter} disabled={Boolean(savedGroups.error) || Boolean(batchAction)} onChange={(event) => changeGroupFilter(event.target.value)}>
+              <option value="all">全部账号</option>
+              <option value="ungrouped">未分组</option>
+              {savedGroups.groups.map(({ name }) => <option key={name} value={`group:${name}`}>{name}</option>)}
+            </select>
+          </div>
+        )}
+      </nav>
+      {showAccountGroups && (
+        <section className="workspace" aria-label="账号分组">
+          <AccountGroups emails={groupAccounts.emails} loadError={groupAccounts.error} saved={savedGroups} groupByEmail={groupByEmail} saveGroups={saveAccountGroups} saveError={groupSaveError} />
+        </section>
+      )}
+      <section className="workspace" hidden={showAccountGroups}>
         <div className="section-heading">
           <div>
             <h2>授权任务</h2>
-            <p>{emailFilter.length
+            <p>{!jobsReady ? (error ? "任务读取失败" : "正在读取任务…") : hasTaskFilters
               ? `匹配 ${pagination.total} 条，共 ${pagination.totalAll ?? pagination.total} 条任务`
               : (pagination.total ? `共 ${pagination.total} 条任务` : "添加邮箱后开始第一条任务")}</p>
           </div>
@@ -791,7 +963,7 @@ function App() {
           <span className={`provider-ready ${sub2apiSettings.adminApiKey ? "" : "incomplete"}`}>
             {sub2apiSettings.adminApiKey ? <Check size={14} /> : <CircleAlert size={14} />}
             {sub2apiSettings.adminApiKey
-              ? `${sub2apiSettings.groupIds.length ? `已配置 · ${sub2apiSettings.groupIds.length} 个号池` : "已配置 · 默认号池"}${sub2apiSettings.proxyId ? " · 已指定代理" : ""}`
+              ? `${sub2apiSettings.groupIds.length ? `已配置 · ${sub2apiSettings.groupIds.length} 个号池` : "已配置 · 默认号池"}${sub2apiSettings.proxyId ? " · 已指定代理" : " · 代理自动选 Zoro"}`
               : "未完成配置"}
           </span>
           {features.sub2apiMonitor && (
@@ -866,6 +1038,22 @@ function App() {
           </div>
         )}
 
+        {(savedGroups.error || groupSaveError) && (
+          <p className="account-group-error" role="alert">{savedGroups.error || groupSaveError}</p>
+        )}
+        {groupNotice && (
+          <div className="global-success" role="status">
+            <Check size={17} />
+            <span>{groupNotice}</span>
+            <button type="button" onClick={() => setGroupNotice("")} title="关闭"><X size={16} /></button>
+          </div>
+        )}
+
+        {features.magpie && <MagpieBar status={magpie} blockedCount={stats.blocked} pendingCount={stats.pending} reset={resetTaskScope} send={importMagpie}
+          excludeFree={excludeFree} toggleFree={() => { setExcludeFree(!excludeFree); setPage(1); }}
+          canSend={canDownloadSelected && magpieJobs.length > 0}
+          busy={batchAction} result={magpieResult} />}
+
         {features.bulkActions && jobs.length > 0 && (
           <div className="selection-toolbar">
             <div className="selection-summary">
@@ -878,6 +1066,20 @@ function App() {
               </button>
             </div>
             <div className="bulk-actions">
+              {!savedGroups.error && savedGroups.groups.length > 0 && (
+                <form className="account-group-controls bulk-group-form" onSubmit={assignSelectedGroup}>
+                  <select aria-label="目标分组" required value={groupDestination} disabled={!selectedJobIds.size || Boolean(batchAction)} onChange={(event) => { setGroupSaveError(""); setGroupDestination(event.target.value); }}>
+                    <option value="" disabled>选择分组</option>
+                    {savedGroups.groups.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                  <button className="secondary-button bulk-button" type="submit" disabled={!groupDestination || !selectedJobIds.size || selectedJobs.length !== selectedJobIds.size || Boolean(batchAction)}>
+                    加入分组
+                  </button>
+                </form>
+              )}
+              {!savedGroups.error && !savedGroups.groups.length && selectedJobIds.size > 0 && (
+                <button type="button" className="secondary-button bulk-button" onClick={() => setShowAccountGroups(true)}>新建分组</button>
+              )}
               {features.cancelAll && (
                 <button
                   type="button"
@@ -957,11 +1159,12 @@ function App() {
               </tr>
             </thead>
             <tbody>
-              {!jobs.length && <EmptyState filtered={emailFilter.length > 0} />}
+              {jobsReady && !jobs.length && <EmptyState filtered={hasTaskFilters} />}
               {jobs.map((job) => (
                 <React.Fragment key={job.id}>
                   <JobRow
                     job={job}
+                    magpieRows={magpie.byEmail.get(job.email.toLowerCase())}
                     token={token}
                     expanded={expandedJobId === job.id}
                     onToggleLogs={() => setExpandedJobId((current) => current === job.id ? null : job.id)}
@@ -974,6 +1177,8 @@ function App() {
                     onUpload={() => uploadSelected([job.id])}
                     sub2apiUploadAvailable={Boolean(features.sub2apiUpload && sub2apiSettings.baseUrl && sub2apiSettings.adminApiKey)}
                     totpSetupAvailable={Boolean(features.totpSetup)}
+                    totpRotationAvailable={Boolean(features.totpRotation)}
+                    onOpenTotpRotation={() => setRotationJob(job)}
                     passwordAddAvailable={Boolean(features.passwordAdd)}
                     forceReloginAvailable={Boolean(features.forceRelogin)}
                     accountProxyUrl={accountProxyUrl}
@@ -1053,47 +1258,83 @@ function App() {
                   )}
                 </div>
                 <div className="provider-config-grid">
-                  {draftSmsProvider.definition.fields.filter((field) => field.type !== "hidden").map((field) => (
+                  {draftSmsProvider.definition.fields.filter((field) => field.type !== "hidden").map((field) => {
+                    const selectedCountryOption = smsNumberOptions.find((option) => option.country === draftSmsProvider.config.country) || null;
+                    const availableTiers = Array.isArray(selectedCountryOption?.tiers) ? selectedCountryOption.tiers : [];
+                    const currentTierValue = (
+                      draftSmsProvider.config.minPrice
+                      && draftSmsProvider.config.minPrice === draftSmsProvider.config.maxPrice
+                      && availableTiers.some((tier) => String(tier.price) === String(draftSmsProvider.config.minPrice))
+                    ) ? String(draftSmsProvider.config.minPrice) : "";
+                    return (
                     <label key={field.key} className={`settings-field ${["price-select", "textarea"].includes(field.type) ? "wide-settings-field" : ""}`}>
                       <span>{field.label}</span>
                       {field.type === "price-select" ? (
-                        <div className="price-select-row">
-                          <div className="price-select-box">
-                            <Settings2 size={15} />
-                            <select
-                              value={draftSmsProvider.config.country || ""}
-                              onChange={(event) => {
-                                const selected = smsNumberOptions.find((option) => option.country === event.target.value);
-                                if (!selected) return;
-                                updateSmsProviderConfig(draftSmsProvider.id, {
-                                  country: selected.country,
-                                  maxPrice: String(selected.price),
-                                  countryLabel: formatSmsCountryName(selected),
-                                });
-                              }}
-                              disabled={!smsNumberOptions.length || smsOptionsLoading}
-                              aria-label="SMSBower 国家与价格"
+                        <>
+                          <div className="price-select-row">
+                            <div className="price-select-box">
+                              <Settings2 size={15} />
+                              <select
+                                value={draftSmsProvider.config.country || ""}
+                                onChange={(event) => {
+                                  const selected = smsNumberOptions.find((option) => option.country === event.target.value);
+                                  if (!selected) return;
+                                  const tierPrice = String(selected.tiers?.[0]?.price ?? selected.price);
+                                  updateSmsProviderConfig(draftSmsProvider.id, {
+                                    country: selected.country,
+                                    minPrice: tierPrice,
+                                    maxPrice: tierPrice,
+                                    countryLabel: formatSmsCountryName(selected),
+                                  });
+                                }}
+                                disabled={!smsNumberOptions.length || smsOptionsLoading}
+                                aria-label="SMSBower 国家与价格"
+                              >
+                                {!smsNumberOptions.length && (
+                                  <option value={draftSmsProvider.config.country || ""}>
+                                    {smsOptionsLoading ? "正在查询实时价格..." : "请先查询实时价格"}
+                                  </option>
+                                )}
+                                {smsNumberOptions.map((option) => (
+                                  <option key={option.country} value={option.country}>{formatSmsPriceOption(option)}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <button
+                              type="button"
+                              className="price-refresh-button"
+                              onClick={() => loadSmsNumberOptions()}
+                              disabled={smsOptionsLoading || !draftSmsProvider.config.apiKey}
                             >
-                              {!smsNumberOptions.length && (
-                                <option value={draftSmsProvider.config.country || ""}>
-                                  {smsOptionsLoading ? "正在查询实时价格..." : "请先查询实时价格"}
-                                </option>
-                              )}
-                              {smsNumberOptions.map((option) => (
-                                <option key={option.country} value={option.country}>{formatSmsPriceOption(option)}</option>
-                              ))}
-                            </select>
+                              {smsOptionsLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+                              {smsOptionsLoading ? "查询中" : "查询价格"}
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            className="price-refresh-button"
-                            onClick={() => loadSmsNumberOptions()}
-                            disabled={smsOptionsLoading || !draftSmsProvider.config.apiKey}
-                          >
-                            {smsOptionsLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
-                            {smsOptionsLoading ? "查询中" : "查询价格"}
-                          </button>
-                        </div>
+                          {availableTiers.length > 0 && (
+                            <div className="price-select-box" style={{ marginTop: "6px" }}>
+                              <Settings2 size={15} />
+                              <select
+                                value={currentTierValue}
+                                onChange={(event) => {
+                                  const val = event.target.value;
+                                  if (!val) return;
+                                  updateSmsProviderConfig(draftSmsProvider.id, {
+                                    minPrice: val,
+                                    maxPrice: val,
+                                  });
+                                }}
+                                aria-label="SMSBower 价格档位"
+                              >
+                                <option value="">不限档位 / 自定义区间（下方填写）</option>
+                                {availableTiers.map((tier) => (
+                                  <option key={tier.price} value={String(tier.price)}>
+                                    {`价格档位 ${tier.price} | 库存 ${tier.count}`}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </>
                       ) : field.type === "textarea" ? (
                         <textarea
                           className="settings-textarea"
@@ -1118,7 +1359,8 @@ function App() {
                         </div>
                       )}
                     </label>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1295,7 +1537,7 @@ function App() {
                   value={sub2apiSettingsDraft.proxyId}
                   onChange={(event) => setSub2apiSettingsDraft((current) => ({ ...current, proxyId: event.target.value }))}
                 >
-                  <option value="">使用账号原配置</option>
+                  <option value="">自动选择 Zoro 出口</option>
                   {sub2apiProxies.map((proxy) => <option key={proxy.id} value={String(proxy.id)}>{formatSub2ApiProxy(proxy)}</option>)}
                 </select>
               </label>
@@ -1462,6 +1704,23 @@ function App() {
           </form>
         </div>
       )}
+      {rotationJob && (
+        <TotpRotationDialog
+          job={jobSelectionIndex.find((item) => item.id === rotationJob.id) && jobs.find((item) => item.id === rotationJob.id) || rotationJob}
+          token={token}
+          apiFetch={apiFetch}
+          accountProxyUrl={accountProxyUrl}
+          onClose={() => setRotationJob(null)}
+          onUpdated={(updated) => {
+            if (!updated) return;
+            setRotationJob(updated);
+            setJobPage((current) => current && {
+              ...current,
+              jobs: current.jobs.map((item) => (item.id === updated.id ? updated : item)),
+            });
+          }}
+        />
+      )}
     </main>
   );
 }
@@ -1473,14 +1732,14 @@ function EmptyState({ filtered = false }) {
         <div className="empty-state">
           <div><Mail size={24} /></div>
           <h3>{filtered ? "没有匹配账号" : "暂无授权任务"}</h3>
-          <p>{filtered ? "当前筛选邮箱不在任务列表中。" : "在右上方输入邮箱地址开始登录。"}</p>
+          <p>{filtered ? "请调整当前筛选条件。" : "在右上方输入邮箱地址开始登录。"}</p>
         </div>
       </td>
     </tr>
   );
 }
 
-function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable, accountProxyUrl }) {
+function JobRow({ job, magpieRows, token, expanded, onToggleLogs, onError, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, totpSetupAvailable, totpRotationAvailable, onOpenTotpRotation, passwordAddAvailable, forceReloginAvailable, accountProxyUrl }) {
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -1627,7 +1886,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onToggl
   }
 
   const inputConfig = getInputConfig(job.status, job.currentPhone);
-  const terminal = ["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(job.status);
+  const terminal = ["completed", "failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status);
 
   return (
     <tr className={`job-row status-${job.status}`}>
@@ -1646,15 +1905,17 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onToggl
           <div className="account-details"><strong>{job.email}</strong><span>{shortId(job.id)}</span></div>
           <LoginMethodBadge job={job} />
         </div>
+        {job.isFree && !magpieRows?.length && <div className="magpie-row">登录时 Free</div>}
+        <MagpieRows rows={magpieRows} pending={job.pendingImport} restricted={job.autoRepairBlocked} />
       </td>
-      <td><StatusBadge status={job.status} /></td>
+      <td>{job.accountRestriction
+        ? <span className="status-badge failed"><Ban size={14} />{job.accountRestriction}</span>
+        : <StatusBadge status={job.status} />}</td>
       <td className="step-cell">
-        <div className="prompt-line">{job.prompt}</div>
-        {job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}
-        {job.autoRepairBlocked && (
-          <div className="row-error">号池监控已永久跳过：{extractResponseMessage(job.autoRepairBlockedReason || "账号已不可用")}</div>
-        )}
+        <div className="prompt-line">{job.autoRepairBlocked ? "已停止重登" : job.pendingImport ? "授权成功，待导入 Magpie" : job.prompt}</div>
+        {(job.lastError || job.autoRepairBlockedReason) && <div className="row-error">{extractResponseMessage(job.lastError || job.autoRepairBlockedReason)}</div>}
         {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
+        <TotpRotationInlineStatus rotation={job.totpRotation} onOpen={onOpenTotpRotation} />
         {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
         {job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
         {job.currentPhone && ["working", "phone", "phone_otp"].includes(job.status) && (
@@ -1725,10 +1986,10 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onToggl
                   className="platform-number-button"
                   onClick={requestSmsNumber}
                   disabled={!smsProvider.ready || submitting || job.smsStatus === "requesting"}
-                  title={smsProvider.ready ? `使用 ${smsProvider.name} 取号` : "请先完成接码平台配置"}
+                  title={smsProvider.ready ? (job.phoneError ? `换用当前 ${smsProvider.name} 配置重新取号` : `使用 ${smsProvider.name} 取号`) : "请先完成接码平台配置"}
                 >
                   {submitting || job.smsStatus === "requesting" ? <LoaderCircle className="spin" size={15} /> : <PhoneIncoming size={15} />}
-                  {smsProvider.name || "平台"}取号
+                  {job.phoneError ? `换号重试 (${smsProvider.name || "平台"})` : `${smsProvider.name || "平台"}取号`}
                 </button>
               </>
             )}
@@ -1765,8 +2026,29 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onToggl
             </button>
           )}
           {totpSetupAvailable && job.canSetupTotp && (
-            <button type="button" className="icon-button" onClick={setupTotp} disabled={submitting} title="设置 2FA">
-              {submitting ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}
+            <button
+              type="button"
+              className="secondary-button totp-setup-button"
+              onClick={setupTotp}
+              disabled={submitting}
+              title="首次设置 2FA（仅限尚未绑定 2FA 的账号）"
+              aria-label={`首次设置 2FA：${job.email}`}
+            >
+              {submitting ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : <ShieldCheck size={16} aria-hidden="true" />}
+              首次设置 2FA
+            </button>
+          )}
+          {totpRotationAvailable && job.canRotateTotp && (
+            <button
+              type="button"
+              className={`secondary-button totp-rotate-button${job.totpRotation?.ownerActionRequired || job.totpRotation?.oldSecretBlocked ? " needs-attention" : ""}`}
+              onClick={onOpenTotpRotation}
+              disabled={submitting}
+              title="更换已经绑定的 2FA 验证器密钥"
+              aria-label={`${rotationButtonLabel(job.totpRotation)}：${job.totpRotation?.maskedEmail || job.email}`}
+            >
+              <KeyRound size={16} aria-hidden="true" />
+              {rotationButtonLabel(job.totpRotation)}
             </button>
           )}
           {passwordAddAvailable && job.canAddPassword && (
@@ -1818,7 +2100,7 @@ function JobLogs({ token, jobId }) {
 
   return (
     <div className="log-panel">
-      <div className="log-title"><FileText size={15} />协议日志</div>
+      <div className="log-title"><FileText size={15} />账号历史与协议日志</div>
       <pre>{logs}</pre>
     </div>
   );
@@ -1844,6 +2126,7 @@ function StatusBadge({ status }) {
     canceled: ["已取消", <Ban size={14} />],
     reauth_required: ["待重新授权", <RefreshCw size={14} />],
     resume_available: ["可继续", <RotateCcw size={14} />],
+    email_required: ["需要输入邮箱", <Mail size={14} />],
   }[status] || [status, null];
   return <span className={`status-badge ${status}`}>{config[1]}{config[0]}</span>;
 }
@@ -2012,7 +2295,8 @@ function operationLabel(type) {
     relogin: "重新登录并授权",
     automatic_relogin: "号池自动重登并授权",
     resume: "继续中断流程",
-    setup_2fa: "设置 2FA",
+    setup_2fa: "首次设置 2FA",
+    rotate_2fa: "更换已有 2FA",
     add_password: "添加密码",
     account_update: "更新账号资料",
     proxy_update: "更新代理 IP",
@@ -2222,8 +2506,15 @@ function resolveSmsProvider(definitions, settings) {
   ));
   const customEntries = definition?.id === "custom" ? inspectCustomSmsEntries(config.entries) : null;
   const ready = requiredFieldsReady && !customEntries?.error;
+  const priceSummary = definition?.id === "smsbower"
+    ? (config.minPrice && config.maxPrice
+      ? (config.minPrice === config.maxPrice ? config.minPrice : `${config.minPrice}~${config.maxPrice}`)
+      : (config.maxPrice ? `≤${config.maxPrice}` : (config.minPrice ? `≥${config.minPrice}` : "")))
+    : "";
   const summary = definition?.id === "custom"
     ? (customEntries?.count ? `${customEntries.count} 个号码` : "")
+    : definition?.id === "smsbower"
+    ? [config.countryLabel || config.country, priceSummary].filter(Boolean).join(" · ")
     : definition
     ? definition.fields
       .filter((field) => field.summary || field.summaryKey)
@@ -2276,7 +2567,8 @@ function formatSmsCountryName(option) {
 
 function formatSmsPriceOption(option) {
   const name = formatSmsCountryName(option);
-  return `${name} | 价格 ${option.price} | 库存 ${option.count}`;
+  const tierHint = Array.isArray(option.tiers) && option.tiers.length > 1 ? ` · ${option.tiers.length}档` : "";
+  return `${name} | 起价 ${option.price}${tierHint} | 库存 ${option.count}`;
 }
 
 function writeLocalJson(key, value) {

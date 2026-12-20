@@ -39,6 +39,17 @@ const sub2api = http.createServer((req, res) => {
 });
 await new Promise((resolve) => sub2api.listen(sub2apiPort, "127.0.0.1", resolve));
 
+const pendingId = "55555555-5555-4555-8555-555555555555";
+const pendingDir = path.join(outputRoot, pendingId);
+const pendingEmail = "pending@example.com";
+await fs.mkdir(pendingDir, { recursive: true });
+await fs.writeFile(path.join(pendingDir, "sub2api-import-oauth.json"), JSON.stringify({
+  type: "sub2api-data", version: 1, accounts: [{ credentials: { email: pendingEmail }, extra: { email: pendingEmail } }],
+}));
+await fs.writeFile(path.join(pendingDir, "job-meta.json"), JSON.stringify({
+  version: 1, email: pendingEmail, status: "completed", result_saved: true, created_at: restoredOperationAt,
+  audit: { pending: true, offlineSince: restoredOperationAt, history: [{ event: "login", at: restoredOperationAt }] },
+}));
 await fs.mkdir(restoredDir, { recursive: true });
 await fs.writeFile(path.join(restoredDir, "sub2api-import-oauth.json"), `${JSON.stringify({
   type: "sub2api-data",
@@ -122,7 +133,10 @@ await fs.writeFile(path.join(interruptedTotpDir, "job-meta.json"), `${JSON.strin
   login_checkpoint_available: true,
 }, null, 2)}\n`);
 
+// Windows child.kill terminates immediately. Deliver the same event inside the test child so shutdown and persisted state are still exercised.
+const windows = process.platform === "win32";
 const child = spawn(process.execPath, [
+  ...(windows ? ["--import", "data:text/javascript,process.once('message', () => { process.disconnect(); process.emit('SIGTERM'); })"] : []),
   path.join(projectRoot, "src", "console-server.mjs"),
   "--host", "127.0.0.1",
   "--port", String(port),
@@ -135,7 +149,7 @@ const child = spawn(process.execPath, [
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(tempRoot, "credentials"),
     TOSUB2_TLS_PROFILE: "chrome142",
   },
-  stdio: ["ignore", "pipe", "pipe"],
+  stdio: windows ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
   windowsHide: true,
 });
 
@@ -150,6 +164,18 @@ try {
   const bootstrap = await waitForJson(`${baseUrl}/api/bootstrap`);
   const headers = { "content-type": "application/json", "x-console-token": bootstrap.token };
   const page = await fetch(`${baseUrl}/api/jobs`, { headers }).then((response) => response.json());
+  const pending = await fetch(`${baseUrl}/api/jobs/query`, { method: "POST", headers, body: JSON.stringify({ pendingOnly: true }) }).then((r) => r.json());
+  assert.equal(pending.stats.pending, 1);
+  assert.deepEqual(pending.selection.map((j) => j.id), [pendingId]);
+  assert.equal(pending.jobs[0].pendingImport, true);
+  assert.equal(pending.jobs[0].canForceRelogin, false);
+  assert.equal(pending.selection[0].canRegenerate, false);
+  for (const route of [`${pendingId}/regenerate`, `${pendingId}/relogin`, "relogin-batch", "reauthorize-batch"]) {
+    const response = await fetch(`${baseUrl}/api/jobs/${route}`, { method: "POST", headers, body: JSON.stringify({ ids: [pendingId] }) });
+    assert.equal(response.status, 409, `${route} 不得重复提交待导入账号`);
+  }
+  const history = await fetch(`${baseUrl}/api/jobs/${pendingId}/logs`, { headers }).then((r) => r.json());
+  assert.match(history.logs, /登录并授权成功/);
   const restored = page.jobs.find((job) => job.id === restoredId);
   assert.equal(restored.status, "failed");
   assert.equal(restored.canDownload, true);
@@ -205,7 +231,8 @@ try {
     delay(3_000).then(() => { throw new Error("monitor request did not start"); }),
   ]);
   const shutdownStartedAt = Date.now();
-  child.kill("SIGTERM");
+  if (windows) child.send("SIGTERM");
+  else child.kill("SIGTERM");
   const exit = await Promise.race([childExit, delay(10_000).then(() => null)]);
   assert.ok(exit, "console did not exit after SIGTERM");
   assert.equal(exit.code, 0, logs);

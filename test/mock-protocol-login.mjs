@@ -24,6 +24,34 @@ try {
     return;
   }
 
+  if (args.rotateTotp) {
+    if (args.email === "rotate-pre-fail@example.com") {
+      console.error("[error] UNEXPECTED_LOGIN_PAGE: simulated login failure before disabling 2FA");
+      process.exitCode = 1;
+      return;
+    }
+    const newSecret = "ONSWG4TFOQQG64TZ";
+    console.log("[2/4] Read current 2FA factor status");
+    console.log("[2fa-rotate-old-disabled] Existing TOTP factor removed and verified absent.");
+    await fs.mkdir(path.dirname(args.totpResult), { recursive: true });
+    await fs.writeFile(args.totpResult, `${JSON.stringify({
+      version: 1,
+      mode: "rotate",
+      email: args.email,
+      old_binding_invalidated: true,
+      new_method_verified: true,
+      activation_succeeded: true,
+      official_confirmed: true,
+      activated_at: new Date().toISOString(),
+      secret: newSecret,
+      otpauth_uri: `otpauth://totp/OpenAI%3A${encodeURIComponent(args.email)}?secret=${newSecret}&issuer=OpenAI`,
+    }, null, 2)}\n`, { mode: 0o600 });
+    console.log("[2fa-rotate-enrolled] New 2FA key created; activating automatically.");
+    console.log("[2fa-rotate-activated] New 2FA factor activated.");
+    console.log("[2fa-rotate-verified] Old factor removed and new factor confirmed active.");
+    return;
+  }
+
   if (args.setupTotp) {
     const secret = "NB2W45DFOIZAQWER";
     const reusingCheckpoint = Boolean(args.resumeCheckpoint && await fileExists(args.resumeCheckpoint));
@@ -247,6 +275,13 @@ try {
     return;
   }
 
+  if (args.email === "email-required@example.com") {
+    console.log("[checkpoint] Saved verified email login state.");
+    console.error("[error] CODEX_AUTH_LOGIN_REQUIRED: simulated Codex authorization returned to the login page");
+    process.exitCode = 1;
+    return;
+  }
+
   if (args.email === "monitor-banned@example.com" && (await fileExists(args.sub2apiOut))) {
     console.error('[error] HTTP 403: { "error": { "message": "Your account has been deactivated.", "code": "account_deactivated" } }');
     process.exitCode = 1;
@@ -297,6 +332,7 @@ function parseArgs(argv) {
     else if (argv[index] === "--checkpoint") parsed.checkpoint = argv[++index];
     else if (argv[index] === "--resume-checkpoint") parsed.resumeCheckpoint = argv[++index];
     else if (argv[index] === "--setup-totp") parsed.setupTotp = true;
+    else if (argv[index] === "--rotate-totp") parsed.rotateTotp = true;
     else if (argv[index] === "--totp-result") parsed.totpResult = argv[++index];
     else if (argv[index] === "--add-password") parsed.addPassword = true;
     else if (argv[index] === "--password-add-result") parsed.passwordAddResult = argv[++index];

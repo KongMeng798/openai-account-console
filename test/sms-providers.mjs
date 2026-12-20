@@ -208,4 +208,62 @@ assert.equal(configuredMailboxCandidates[0].code, "752941");
 
 assert.throws(() => createSmsProvider("unknown", {}), /受支持/);
 
+// Multi-tier getPricesV2 + minPrice/maxPrice/providerIds support
+const tieredRequests = [];
+const tieredClient = createSmsBowerClient({
+  apiKey: "test-api-key",
+  fetchImpl: async (url) => {
+    const requestUrl = new URL(url);
+    tieredRequests.push(requestUrl);
+    const action = requestUrl.searchParams.get("action");
+    if (action === "getPrices") {
+      return new Response(JSON.stringify({ 48: { dr: { cost: 0.147, count: 1000 } } }), { status: 200 });
+    }
+    if (action === "getPricesV2") {
+      return new Response(JSON.stringify({ 48: { dr: { "0.052": 872, "0.004": 500, "0.147": 120 } } }), { status: 200 });
+    }
+    if (action === "getCountries") {
+      return new Response(JSON.stringify([{ id: 48, chn: "荷兰" }]), { status: 200 });
+    }
+    if (action === "getNumber") {
+      return new Response("ACCESS_NUMBER:act-2:31612345678", { status: 200 });
+    }
+    return new Response("BAD_ACTION", { status: 200 });
+  },
+});
+const tieredOptions = await tieredClient.getPriceOptions("dr");
+assert.deepEqual(tieredOptions[0].tiers, [
+  { price: 0.004, count: 500 },
+  { price: 0.052, count: 872 },
+  { price: 0.147, count: 120 },
+]);
+const tieredProvider = createSmsProvider("smsbower", {
+  apiKey: "test-api-key",
+  service: "dr",
+  country: "48",
+  minPrice: "0.052",
+  maxPrice: "0.147",
+  providerIds: "3451, 3532",
+  countryLabel: "荷兰",
+}, {
+  fetchImpl: async (url) => {
+    const requestUrl = new URL(url);
+    tieredRequests.push(requestUrl);
+    return new Response("ACCESS_NUMBER:act-3:31612345679", { status: 200 });
+  },
+});
+assert.equal(tieredProvider.serviceLabel, "荷兰");
+await tieredProvider.getNumber();
+const getNumReq = tieredRequests[tieredRequests.length - 1];
+assert.equal(getNumReq.searchParams.get("minPrice"), "0.052");
+assert.equal(getNumReq.searchParams.get("maxPrice"), "0.147");
+assert.equal(getNumReq.searchParams.get("providerIds"), "3451,3532");
+assert.throws(() => createSmsProvider("smsbower", {
+  apiKey: "test-api-key",
+  service: "dr",
+  country: "48",
+  minPrice: "0.2",
+  maxPrice: "0.1",
+}), /不能大于/);
+
 console.log("sms provider tests passed");

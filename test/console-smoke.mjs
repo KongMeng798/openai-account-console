@@ -36,7 +36,10 @@ const sub2api = http.createServer(async (req, res) => {
   }
   if (req.method === "GET" && req.url === "/api/v1/admin/proxies/all") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify([{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" }]));
+    res.end(JSON.stringify([
+      { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" },
+      { id: 4, name: "Zoro", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ip_address: "198.51.100.20", status: "active" },
+    ]));
     return;
   }
   if (req.method === "POST" && req.url === "/api/v1/admin/accounts/batch") {
@@ -152,6 +155,9 @@ try {
   assert.equal(typeof bootstrap.token, "string");
   const headers = { "content-type": "application/json", "x-console-token": bootstrap.token };
 
+  assert.equal(bootstrap.features.magpie, true);
+  const noAuth = await fetch(`${baseUrl}/api/magpie/status`, { method: "POST" });
+  assert.equal(noAuth.status, 403);
   const pageResponse = await fetch(`${baseUrl}/`);
   assert.equal(pageResponse.status, 200);
   assert.match(pageResponse.headers.get("content-type") || "", /text\/html;\s*charset=utf-8/i);
@@ -191,6 +197,39 @@ try {
   assert.equal(postMailBatch.jobs.find((job) => job.email === "post-password@example.com").loginMode, "password");
   assert.equal(postMailBatch.jobs.find((job) => job.email === "post-unordered@example.com").loginMode, "password");
   postMailBatch.jobs.forEach((job) => assert.equal(job.autoEmailOtp, true));
+
+  const noTransfer = await fetch(`${baseUrl}/api/magpie/import`, {
+    method: "POST", headers, body: JSON.stringify({ ids: [postMailBatch.jobs[0].id] }),
+  });
+  assert.equal(noTransfer.status, 400);
+  assert.match((await noTransfer.json()).error, /请确认/);
+
+  async function queryGroupedJobs(group, emails) {
+    const response = await fetch(`${baseUrl}/api/jobs/query`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ page: 2, group, emails }),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const data = JSON.parse(text);
+    assert.equal(data.pagination.page, 1);
+    assert.equal(data.pagination.totalAll, 3);
+    assert.equal(data.pagination.total, data.selection.length);
+    assert.deepEqual(data.jobs.map(({ id }) => id), data.selection.map(({ id }) => id));
+    return data.selection.map(({ email }) => email).sort();
+  }
+
+  const groupEmails = ["POST-BODY@example.com", "post-password@example.com"];
+  assert.deepEqual(await queryGroupedJobs({ emails: groupEmails, exclude: false }), [
+    "post-body@example.com", "post-password@example.com",
+  ]);
+  assert.deepEqual(await queryGroupedJobs({ emails: groupEmails, exclude: false }, [
+    "post-password@example.com", "post-unordered@example.com",
+  ]), ["post-password@example.com"]);
+  assert.deepEqual(await queryGroupedJobs({ emails: groupEmails, exclude: true }), ["post-unordered@example.com"]);
+  assert.deepEqual(await queryGroupedJobs({ emails: [], exclude: false }), []);
+  assert.equal((await queryGroupedJobs({ emails: [], exclude: true })).length, 3);
 
   const postMailSourceResponse = await fetch(`${baseUrl}/api/jobs/export-source`, {
     method: "POST",
@@ -351,6 +390,23 @@ try {
   const mfaPromptJobId = (await mfaPromptResponse.json()).job.id;
   const mfaPromptJob = await waitForJob(headers, mfaPromptJobId, (value) => value.status === "mfa_otp");
   assert.equal(mfaPromptJob.prompt, "请输入 6 位 2FA 验证码");
+
+  const emailRequiredResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: "email-required@example.com" }),
+  });
+  assert.equal(emailRequiredResponse.status, 201);
+  const emailRequiredJobId = (await emailRequiredResponse.json()).job.id;
+  const emailRequiredJob = await waitForJob(
+    headers,
+    emailRequiredJobId,
+    (value) => value.status === "email_required",
+  );
+  assert.equal(emailRequiredJob.prompt, "需要输入邮箱后重新登录");
+  assert.equal(emailRequiredJob.canRetry, true);
+  assert.equal(emailRequiredJob.canForceRelogin, true);
+
   const mfaInputResponse = await fetch(`${baseUrl}/api/jobs/${mfaPromptJobId}/input`, {
     method: "POST",
     headers,
@@ -619,7 +675,10 @@ try {
       { id: 7, name: "测试号池", status: "active" },
       { id: 8, name: "备用号池", status: "active" },
     ],
-    proxies: [{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ipAddress: "203.0.113.10", status: "active" }],
+    proxies: [
+      { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ipAddress: "203.0.113.10", status: "active" },
+      { id: 4, name: "Zoro", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ipAddress: "198.51.100.20", status: "active" },
+    ],
   });
 
   const uploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
@@ -665,6 +724,7 @@ try {
     }),
   });
   assert.equal(legacyUploadResponse.status, 200, await legacyUploadResponse.text());
+  assert.equal(uploadedAccounts[0].proxy_id, 4, "未显式选代理时应自动绑定 Zoro 出口");
   assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "session", "旧配置未填写时应使用 Sub2API 的推荐默认值");
 
   const disabledFingerprintUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
@@ -931,6 +991,20 @@ try {
     (value) => value.status === "failed" && value.autoRepairBlocked,
   );
   assert.match(blockedJob.autoRepairBlockedReason, /deactivated/i);
+  assert.equal(blockedJob.accountRestriction, "已停用", "明确停用的账号不能只显示为登录失败");
+  assert.equal(blockedJob.canRetry, false);
+  assert.equal(blockedJob.canForceRelogin, false);
+  for (const route of [`${bannedJobId}/retry`, `${bannedJobId}/relogin`, "relogin-batch", "reauthorize-batch"]) {
+    const response = await fetch(`${baseUrl}/api/jobs/${route}`, { method: "POST", headers, body: JSON.stringify({ ids: [bannedJobId] }) });
+    assert.equal(response.status, 409, `${route} 不得重新提交已受限的账号`);
+  }
+  const restrictedLogs = await fetch(`${baseUrl}/api/jobs/${bannedJobId}/logs`, { headers }).then((r) => r.json());
+  assert.match(restrictedLogs.logs, /首次记录账号受限/);
+  const blockedPage = await fetch(`${baseUrl}/api/jobs/query`, {
+    method: "POST", headers, body: JSON.stringify({ blockedOnly: true }),
+  }).then((response) => response.json());
+  assert.equal(blockedPage.stats.blocked, 1);
+  assert.deepEqual(blockedPage.selection.map((item) => item.id), [bannedJobId], "停用筛选不能选入普通登录失败或掉线的账号");
   const blockedCheckResponse = await fetch(`${baseUrl}/api/sub2api/monitor/check`, {
     method: "POST",
     headers,
@@ -953,14 +1027,12 @@ try {
     directRiskCreated.job.id,
     (value) => value.status === "failed",
   );
-  assert.match(directRiskFailed.lastError || "", /直连 TLS 指纹筛选已经使用过/);
-  const directRiskReloginResponse = await fetch(`${baseUrl}/api/jobs/${directRiskCreated.job.id}/relogin`, {
-    method: "POST",
-    headers,
-    body: "{}",
+  assert.equal(directRiskFailed.securityCheckRequired, true);
+  assert.equal(directRiskFailed.autoRepairEligible, false);
+  const stoppedBatch = await fetch(`${baseUrl}/api/jobs/relogin-batch`, {
+    method: "POST", headers, body: JSON.stringify({ ids: [directRiskCreated.job.id] }),
   });
-  assert.equal(directRiskReloginResponse.status, 200, await directRiskReloginResponse.text());
-  await waitForJob(headers, directRiskCreated.job.id, (value) => value.status === "completed");
+  assert.equal(stoppedBatch.status, 409, "需人工校验时不允许批量重试");
 
   const rotatingProxy = "socks5h://account-region-JP-sid-initial-t-20:password@proxy.example:5000";
   const proxyRetryResponse = await fetch(`${baseUrl}/api/jobs`, {
@@ -970,15 +1042,9 @@ try {
   });
   assert.equal(proxyRetryResponse.status, 201);
   const proxyRetryCreated = await proxyRetryResponse.json();
-  const proxyRetryCompleted = await waitForJob(
-    headers,
-    proxyRetryCreated.job.id,
-    (value) => value.status === "completed",
-  );
-  assert.equal(proxyRetryCompleted.canDownload, true);
-  const proxyRetryLogs = await fetch(`${baseUrl}/api/jobs/${proxyRetryCreated.job.id}/logs`, { headers }).then((response) => response.json());
-  assert.match(proxyRetryLogs.logs, /正在检测第 1\/10 个新代理会话/);
-  assert.match(proxyRetryLogs.logs, /正在检测第 3\/10 个新代理会话/);
+  const proxyPaused = await waitForJob(headers, proxyRetryCreated.job.id, (value) => value.status === "failed");
+  assert.equal(proxyPaused.securityCheckRequired, true);
+  assert.equal(proxyPaused.canDownload, false);
 
   const proxyAlwaysResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -992,10 +1058,9 @@ try {
     proxyAlwaysCreated.job.id,
     (value) => value.status === "failed",
   );
-  assert.match(proxyAlwaysFailed.lastError || "", /自动更换 10 次/);
+  assert.match(proxyAlwaysFailed.lastError, /人工安全校验/);
   const proxyAlwaysLogs = await fetch(`${baseUrl}/api/jobs/${proxyAlwaysCreated.job.id}/logs`, { headers }).then((response) => response.json());
-  assert.equal((proxyAlwaysLogs.logs.match(/个新代理会话/g) || []).length, 10);
-  assert.doesNotMatch(proxyAlwaysLogs.logs, /正在检测第 11\//);
+  assert.equal((proxyAlwaysLogs.logs.match(/个新代理会话/g) || []).length, 1, "安全校验后不得自动重新尝试");
 
   const proxyConnectionResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1031,6 +1096,7 @@ try {
       jobId,
       profileJob.id,
       mfaPromptJobId,
+      emailRequiredJobId,
       wrongEmailOtpJobId,
       ...batch.jobs.map((item) => item.id),
       proxyRetryCreated.job.id,
@@ -1049,7 +1115,7 @@ try {
     throw new Error(`delete request failed with HTTP ${deleteResponse.status}: ${await deleteResponse.text()}`);
   }
   const deleted = await deleteResponse.json();
-  assert.equal(deleted.deleted, 27);
+  assert.equal(deleted.deleted, 28);
 
   const finalPage = await (await fetch(`${baseUrl}/api/jobs`, { headers })).json();
   assert.equal(finalPage.pagination.total, 0);

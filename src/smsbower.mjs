@@ -54,9 +54,15 @@ export function createSmsBowerClient(options = {}) {
   }
 
   return {
-    async getNumber(service, country, maxPrice = "") {
+    async getNumber(service, country, optionsOrMaxPrice = "") {
+      const options = typeof optionsOrMaxPrice === "object" && optionsOrMaxPrice !== null
+        ? optionsOrMaxPrice
+        : { maxPrice: optionsOrMaxPrice };
       const params = { service, country };
-      if (maxPrice !== "") params.maxPrice = maxPrice;
+      if (options.minPrice !== undefined && options.minPrice !== "") params.minPrice = options.minPrice;
+      if (options.maxPrice !== undefined && options.maxPrice !== "") params.maxPrice = options.maxPrice;
+      if (options.providerIds) params.providerIds = options.providerIds;
+      if (options.exceptProviderIds) params.exceptProviderIds = options.exceptProviderIds;
       const text = await request("getNumber", params);
       const match = /^ACCESS_NUMBER:([^:]+):(\+?\d+)$/.exec(text);
       if (!match) throw responseError(text, "获取手机号失败");
@@ -67,14 +73,23 @@ export function createSmsBowerClient(options = {}) {
     },
 
     async getPriceOptions(service) {
-      const [pricesText, countriesText] = await Promise.all([
+      const [pricesText, countriesText, pricesV2Text] = await Promise.all([
         request("getPrices", { service }),
         request("getCountries"),
+        request("getPricesV2", { service }).catch(() => ""),
       ]);
+      let pricesV2 = null;
+      if (pricesV2Text) {
+        try {
+          const parsed = JSON.parse(pricesV2Text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) pricesV2 = parsed;
+        } catch {}
+      }
       return normalizePriceOptions(
         parseJsonResponse(pricesText, "价格接口返回格式不正确"),
         parseJsonResponse(countriesText, "国家接口返回格式不正确"),
         service,
+        pricesV2,
       );
     },
 
@@ -132,7 +147,7 @@ function parseJsonResponse(value, fallback) {
   }
 }
 
-function normalizePriceOptions(prices, countries, service) {
+function normalizePriceOptions(prices, countries, service, pricesV2 = null) {
   if (!prices || typeof prices !== "object" || Array.isArray(prices)) {
     throw new SmsBowerError("价格接口返回格式不正确", { terminal: true });
   }
@@ -145,6 +160,7 @@ function normalizePriceOptions(prices, countries, service) {
     });
   });
 
+  const tiersByCountry = extractPriceTiersMap(pricesV2, service, countryIndex);
   const options = new Map();
   Object.entries(prices).forEach(([countryKey, services]) => {
     const details = services?.[service] || services;
@@ -154,6 +170,7 @@ function normalizePriceOptions(prices, countries, service) {
     const countryInfo = countryIndex.get(String(countryKey).toLowerCase()) || {};
     const country = String(countryInfo.activate_org_code ?? countryKey);
     if (!/^\d{1,5}$/.test(country)) return;
+    const tiers = tiersByCountry.get(country);
     const option = {
       country,
       title: safeMessage(countryInfo.chn || countryInfo.title || countryInfo.eng || fallbackCountryName(country)),
@@ -161,8 +178,9 @@ function normalizePriceOptions(prices, countries, service) {
         ? String(countryInfo.iso).toUpperCase()
         : "",
       prefix: String(countryInfo.prefix || "").replace(/\D/g, "").slice(0, 4),
-      price: cost,
+      price: tiers?.length ? tiers[0].price : cost,
       count: Math.floor(count),
+      ...(tiers?.length ? { tiers } : {}),
     };
     const existing = options.get(country);
     if (!existing || option.price < existing.price) options.set(country, option);
@@ -175,6 +193,29 @@ function normalizePriceOptions(prices, countries, service) {
   ));
   if (!result.length) throw new SmsBowerError("OpenAI 当前没有可购买的国家号码", { terminal: true });
   return result;
+}
+
+function extractPriceTiersMap(pricesV2, service, countryIndex) {
+  const map = new Map();
+  if (!pricesV2 || typeof pricesV2 !== "object" || Array.isArray(pricesV2)) return map;
+  Object.entries(pricesV2).forEach(([countryKey, services]) => {
+    const tierMap = services?.[service] || services;
+    if (!tierMap || typeof tierMap !== "object" || Array.isArray(tierMap)) return;
+    const countryInfo = countryIndex.get(String(countryKey).toLowerCase()) || {};
+    const country = String(countryInfo.activate_org_code ?? countryKey);
+    if (!/^\d{1,5}$/.test(country)) return;
+    const tiers = Object.entries(tierMap)
+      .map(([rawPrice, rawCount]) => ({
+        price: Number(rawPrice),
+        count: Math.floor(Number(rawCount)),
+      }))
+      .filter((tier) => Number.isFinite(tier.price) && tier.price > 0 && Number.isFinite(tier.count) && tier.count > 0)
+      .sort((a, b) => a.price - b.price);
+    if (!tiers.length) return;
+    const existing = map.get(country) || [];
+    if (tiers.length > existing.length) map.set(country, tiers);
+  });
+  return map;
 }
 
 function collectCountryRecords(value) {
