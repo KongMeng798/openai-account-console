@@ -3307,6 +3307,10 @@ async function handleRotateTotpStart(job, body = {}) {
   if (body.confirmIntent !== true) {
     throw httpError(400, "请先明确确认更换已绑定验证器密钥的意图");
   }
+  const idempotencyKey = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim().slice(0, 64) : null;
+  if (current && idempotencyKey && current.idempotencyKey === idempotencyKey && current.phase === "completed") {
+    return { status: 200, payload: { duplicatePrevented: true } };
+  }
   const autoExecute = body.autoExecute === true;
   if (autoExecute) {
     if (job.autoRepairBlocked) {
@@ -3337,10 +3341,6 @@ async function handleRotateTotpStart(job, body = {}) {
   const simplifiedConfirm = body.simplifiedConfirm === true;
   const hasBackupAccess = body.hasBackupAccess === true;
   const backupAccessMethod = typeof body.backupAccessMethod === "string" ? body.backupAccessMethod.trim() : "";
-  const idempotencyKey = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim().slice(0, 64) : null;
-  if (current && idempotencyKey && current.idempotencyKey === idempotencyKey && current.phase === "completed") {
-    return { status: 200, payload: { duplicatePrevented: true } };
-  }
   const nextState = createInitialRotationState({
     email: job.email,
     oldSecret: job.totpSecret || "",

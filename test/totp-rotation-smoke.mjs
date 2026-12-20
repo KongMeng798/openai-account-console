@@ -287,6 +287,15 @@ try {
   assert.equal(partial.data.rotation.phaseLabel, "待核实");
   assert.equal(partial.data.rotation.complete, false);
 
+  // Duplicate start while in pending_verification must be blocked
+  const dupPending = await postJson(`${baseUrl}/api/jobs/${alice.id}/rotate-2fa/start`, headers, {
+    confirmEmail: "alice@example.com",
+    confirmIntent: true,
+    simplifiedConfirm: true,
+  });
+  assert.equal(dupPending.status, 409);
+  assert.equal(dupPending.data.duplicatePrevented, true);
+
   // Final verification -> ALL 4 invariants satisfied -> 更换完成
   const done = await postJson(`${baseUrl}/api/jobs/${alice.id}/rotate-2fa/complete`, headers, {
     officialConfirmed: true,

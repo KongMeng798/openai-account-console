@@ -64,6 +64,7 @@ export const DUPLICATE_BLOCKED_PHASES = new Set([
   "in_progress",
   "official_unknown",
   "official_changed_local_pending",
+  "pending_verification",
 ]);
 
 export const CANCELABLE_ROTATION_PHASES = new Set([

@@ -979,7 +979,13 @@ async function rotateChatgptTotp(client, { chatgptBase, email, deviceId, oldSecr
     headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
     referer: `${chatgptBase}/`,
   });
-  const oldFactorId = beforeInfo?.native_default_factor_id || beforeInfo?.factors?.totp?.[0]?.id || "";
+  const totpFactors = Array.isArray(beforeInfo?.factors?.totp)
+    ? beforeInfo.factors.totp.filter((factor) => factor?.id)
+    : [];
+  const defaultIsTotp = totpFactors.some((factor) => factor.id === beforeInfo?.native_default_factor_id);
+  const oldFactorId = defaultIsTotp
+    ? beforeInfo.native_default_factor_id
+    : (totpFactors[0]?.id || "");
   if (!hasEnabledTotp(beforeInfo) || !oldFactorId) {
     await writePrivateJson(resultPath, {
       version: 1,
@@ -1139,10 +1145,10 @@ async function rotateChatgptTotp(client, { chatgptBase, email, deviceId, oldSecr
       headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/mfa_info"),
       referer: `${chatgptBase}/`,
     });
-    const afterTotp = Array.isArray(afterInfo?.factors?.totp) ? afterInfo.factors.totp : [];
-    const newFactorId = afterInfo?.native_default_factor_id || afterTotp[0]?.id || "";
-    finalOldGone = !afterTotp.some((factor) => factor?.id === oldFactorId);
-    newMethodVerified = Boolean(afterInfo?.mfa_enabled_v2 && newFactorId && newFactorId !== oldFactorId);
+    const afterTotp = Array.isArray(afterInfo?.factors?.totp) ? afterInfo.factors.totp.filter((factor) => factor?.id) : [];
+    const newFactorId = afterTotp.find((factor) => factor.id !== oldFactorId)?.id || "";
+    finalOldGone = !afterTotp.some((factor) => factor.id === oldFactorId);
+    newMethodVerified = Boolean(afterInfo?.mfa_enabled_v2 && newFactorId);
   } catch {
     newMethodVerified = false;
   }
