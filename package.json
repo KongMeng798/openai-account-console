@@ -1,7 +1,7 @@
 {
-  "name": "tosub2",
+  "name": "openai-account-console",
   "version": "1.7.1",
-  "description": "通过协议登录 ChatGPT、完成 Codex 授权并生成 sub2api 导入文件",
+  "description": "OpenAI / ChatGPT / Codex 账号控制台：协议登录、2FA 轮换、退出所有设备、分组与 Sub2API / Magpie 协同",
   "type": "module",
   "scripts": {
     "dev": "node src/console-server.mjs",
@@ -18,16 +18,16 @@
     "oauth",
     "sub2api"
   ],
-  "author": "poxiao33",
+  "author": "KongMeng798 (based on poxiao33/toSub2)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/poxiao33/toSub2.git"
+    "url": "git+https://github.com/KongMeng798/openai-account-console.git"
   },
   "bugs": {
-    "url": "https://github.com/poxiao33/toSub2/issues"
+    "url": "https://github.com/KongMeng798/openai-account-console/issues"
   },
-  "homepage": "https://github.com/poxiao33/toSub2#readme",
+  "homepage": "https://github.com/KongMeng798/openai-account-console#readme",
   "dependencies": {
     "@vitejs/plugin-react": "^5.1.1",
     "jsdom": "26.1.0",

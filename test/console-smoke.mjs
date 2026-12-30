@@ -38,7 +38,7 @@ const sub2api = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify([
       { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" },
-      { id: 4, name: "Zoro", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ip_address: "198.51.100.20", status: "active" },
+      { id: 4, name: "DefaultExit", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ip_address: "198.51.100.20", status: "active" },
     ]));
     return;
   }
@@ -137,6 +137,7 @@ const child = spawn(process.execPath, [
     TOSUB2_TLS_PROFILE: "chrome142",
     PROXY_CONNECTION_RETRY_BASE_MS: "1",
     SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
+    SUB2API_DEFAULT_PROXY_NAME: "DefaultExit",
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -677,7 +678,7 @@ try {
     ],
     proxies: [
       { id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ipAddress: "203.0.113.10", status: "active" },
-      { id: 4, name: "Zoro", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ipAddress: "198.51.100.20", status: "active" },
+      { id: 4, name: "DefaultExit", protocol: "socks5h", host: "proxy-exit.example", port: 1080, ipAddress: "198.51.100.20", status: "active" },
     ],
   });
 
@@ -724,7 +725,7 @@ try {
     }),
   });
   assert.equal(legacyUploadResponse.status, 200, await legacyUploadResponse.text());
-  assert.equal(uploadedAccounts[0].proxy_id, 4, "未显式选代理时应自动绑定 Zoro 出口");
+  assert.equal(uploadedAccounts[0].proxy_id, 4, "未显式选代理时应自动绑定 SUB2API_DEFAULT_PROXY_NAME 指定的出口");
   assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "session", "旧配置未填写时应使用 Sub2API 的推荐默认值");
 
   const disabledFingerprintUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {

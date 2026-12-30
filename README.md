@@ -1,12 +1,10 @@
-# toSub2
+# openai-account-console
 
-QQ 交流群：`1085165735`
-
-[点击链接加入群聊【toSub2】](https://qm.qq.com/q/n40xuIClm8)
-
-toSub2 是一个本地网页工具，通过协议请求完成 ChatGPT 登录和 Codex OAuth（授权登录），自动判断账号是否需要绑定手机号，并生成可供 sub2api 导入的 JSON（结构化数据）文件。
+基于 [poxiao33/toSub2](https://github.com/poxiao33/toSub2)（MIT）演进的本地 OpenAI / ChatGPT / Codex 账号控制台。除协议登录、Codex OAuth 授权与 Sub2API 导出/上传/监控外，新增 2FA 更换、一键退出所有设备（静默期自动暂停 Sub2API 重登）、账号分组及本机 Magpie 协同。
 
 > 本项目不是 OpenAI 官方项目。上游登录接口随时可能变化。
+>
+> 可选环境变量：`SUB2API_DEFAULT_PROXY_NAME` — 上传到 Sub2API 且未手动选代理时，按名称自动匹配该代理出口（留空则不自动绑定）。
 
 ![toSub2 控制台](docs/console.png)
 

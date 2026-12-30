@@ -340,9 +340,12 @@ function App() {
       setSub2apiGroups(Array.isArray(data.groups) ? data.groups : []);
       const proxies = Array.isArray(data.proxies) ? data.proxies : [];
       setSub2apiProxies(proxies);
-      const zoro = proxies.find((proxy) => String(proxy.name || "").trim().toLowerCase() === "zoro");
-      if (zoro) {
-        setSub2apiSettingsDraft((current) => (current.proxyId ? current : { ...current, proxyId: String(zoro.id) }));
+      const defaultProxyName = String(features.sub2apiDefaultProxyName || "").trim().toLowerCase();
+      if (defaultProxyName) {
+        const defaultProxy = proxies.find((proxy) => String(proxy.name || "").trim().toLowerCase() === defaultProxyName);
+        if (defaultProxy) {
+          setSub2apiSettingsDraft((current) => (current.proxyId ? current : { ...current, proxyId: String(defaultProxy.id) }));
+        }
       }
     } catch (requestError) {
       setSub2apiGroups([]);
@@ -967,7 +970,7 @@ function App() {
           <span className={`provider-ready ${sub2apiSettings.adminApiKey ? "" : "incomplete"}`}>
             {sub2apiSettings.adminApiKey ? <Check size={14} /> : <CircleAlert size={14} />}
             {sub2apiSettings.adminApiKey
-              ? `${sub2apiSettings.groupIds.length ? `已配置 · ${sub2apiSettings.groupIds.length} 个号池` : "已配置 · 默认号池"}${sub2apiSettings.proxyId ? " · 已指定代理" : " · 代理自动选 Zoro"}`
+              ? `${sub2apiSettings.groupIds.length ? `已配置 · ${sub2apiSettings.groupIds.length} 个号池` : "已配置 · 默认号池"}${sub2apiSettings.proxyId ? " · 已指定代理" : features.sub2apiDefaultProxyName ? ` · 代理自动选 ${features.sub2apiDefaultProxyName}` : ""}`
               : "未完成配置"}
           </span>
           {features.sub2apiMonitor && (
@@ -1546,7 +1549,7 @@ function App() {
                   value={sub2apiSettingsDraft.proxyId}
                   onChange={(event) => setSub2apiSettingsDraft((current) => ({ ...current, proxyId: event.target.value }))}
                 >
-                  <option value="">自动选择 Zoro 出口</option>
+                  <option value="">{features.sub2apiDefaultProxyName ? `自动选择 ${features.sub2apiDefaultProxyName}` : "不绑定代理（使用 Sub2API 默认出口）"}</option>
                   {sub2apiProxies.map((proxy) => <option key={proxy.id} value={String(proxy.id)}>{formatSub2ApiProxy(proxy)}</option>)}
                 </select>
               </label>

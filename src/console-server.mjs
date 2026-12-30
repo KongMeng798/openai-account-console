@@ -53,6 +53,7 @@ const TOTP_ROTATE_RESULT_FILENAME = "totp-rotate-result.json";
 const LOGOUT_ALL_RESULT_FILENAME = "logout-all-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
+const SUB2API_DEFAULT_PROXY_NAME = String(process.env.SUB2API_DEFAULT_PROXY_NAME || "").trim();
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
@@ -231,6 +232,7 @@ async function handleApi(req, res, requestUrl) {
         cancelAll: true,
         magpie: magpieLocal,
         sub2apiUpload: true,
+        sub2apiDefaultProxyName: SUB2API_DEFAULT_PROXY_NAME,
         sub2apiMonitor: true,
         tlsFingerprint: true,
         totpSetup: true,
@@ -2612,15 +2614,17 @@ async function buildSub2ApiUploadPayload(downloadable) {
   };
 }
 
-// 上传时未显式选代理，默认按名称绑定 Zoro 出口；代理列表读取失败不阻断上传。
+// 上传时未显式选代理，且配置了 SUB2API_DEFAULT_PROXY_NAME，则按名称自动匹配；代理列表读取失败不阻断上传。
 async function resolveSub2ApiUploadProxyId(config) {
   if (config.proxyId > 0) return config.proxyId;
+  if (!SUB2API_DEFAULT_PROXY_NAME) return 0;
   try {
     const payload = await requestSub2Api(config, "/api/v1/admin/proxies/all");
     const proxies = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : [];
+    const targetName = SUB2API_DEFAULT_PROXY_NAME.toLowerCase();
     const match = proxies.find((proxy) => {
       const id = Number(proxy?.id);
-      return String(proxy?.name || "").trim().toLowerCase() === "zoro" && Number.isSafeInteger(id) && id > 0;
+      return String(proxy?.name || "").trim().toLowerCase() === targetName && Number.isSafeInteger(id) && id > 0;
     });
     return match ? Number(match.id) : 0;
   } catch {
