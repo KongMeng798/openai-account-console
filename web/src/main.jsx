@@ -18,6 +18,7 @@ import {
   ListPlus,
   LoaderCircle,
   LogIn,
+  LogOut,
   Mail,
   MailCheck,
   Plus,
@@ -118,6 +119,9 @@ function App() {
   });
   const [uploadNotice, setUploadNotice] = useState("");
   const [rotationJob, setRotationJob] = useState(null);
+  const [logoutAllJob, setLogoutAllJob] = useState(null);
+  const [logoutAllSubmitting, setLogoutAllSubmitting] = useState(false);
+  const [logoutAllError, setLogoutAllError] = useState("");
   const [accountProxyUrl, setAccountProxyUrl] = useState(() => readLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY));
 
   useEffect(() => writeLocalJson(SMS_PROVIDER_SETTINGS_KEY, smsSettings), [smsSettings]);
@@ -1179,6 +1183,11 @@ function App() {
                     totpSetupAvailable={Boolean(features.totpSetup)}
                     totpRotationAvailable={Boolean(features.totpRotation)}
                     onOpenTotpRotation={() => setRotationJob(job)}
+                    logoutAllAvailable={Boolean(features.logoutAll)}
+                    onOpenLogoutAll={() => {
+                      setLogoutAllError("");
+                      setLogoutAllJob(job);
+                    }}
                     passwordAddAvailable={Boolean(features.passwordAdd)}
                     forceReloginAvailable={Boolean(features.forceRelogin)}
                     accountProxyUrl={accountProxyUrl}
@@ -1721,7 +1730,93 @@ function App() {
           }}
         />
       )}
+      {logoutAllJob && (
+        <LogoutAllDialog
+          job={jobs.find((item) => item.id === logoutAllJob.id) || logoutAllJob}
+          submitting={logoutAllSubmitting}
+          errorMessage={logoutAllError}
+          onClose={() => {
+            if (logoutAllSubmitting) return;
+            setLogoutAllJob(null);
+            setLogoutAllError("");
+          }}
+          onConfirm={async () => {
+            setLogoutAllSubmitting(true);
+            setLogoutAllError("");
+            try {
+              const data = await apiFetch(token, `/api/jobs/${logoutAllJob.id}/logout-all`, {
+                method: "POST",
+                body: JSON.stringify(accountProxyUrl.trim() ? { proxyUrl: accountProxyUrl.trim() } : {}),
+              });
+              if (data?.job) {
+                setJobPage((current) => current && {
+                  ...current,
+                  jobs: current.jobs.map((item) => (item.id === data.job.id ? data.job : item)),
+                });
+              }
+              setLogoutAllJob(null);
+              setError("");
+            } catch (err) {
+              setLogoutAllError(err.message);
+            } finally {
+              setLogoutAllSubmitting(false);
+            }
+          }}
+        />
+      )}
     </main>
+  );
+}
+
+function LogoutAllDialog({ job, submitting, errorMessage, onClose, onConfirm }) {
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (event.key === "Escape" && !submitting) {
+        event.preventDefault();
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [submitting, onClose]);
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !submitting) onClose();
+      }}
+    >
+      <div className="batch-dialog logout-all-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-all-title">
+        <div className="dialog-header">
+          <div>
+            <h2 id="logout-all-title">退出所有设备</h2>
+            <span>{job.email}</span>
+          </div>
+          <button type="button" className="icon-button" onClick={onClose} disabled={submitting} title="关闭">
+            <X size={18} />
+          </button>
+        </div>
+        <div className="dialog-hint">
+          确认后会用当前账号重新协议登录，并调用官方 <code>POST /backend-api/accounts/logout_all</code> 退出全部已登录设备：
+          <ul className="logout-all-notes">
+            <li>当前及全部网页 / App 会话与现有 OAuth 令牌会失效，Sub2API、Magpie 中该账号的旧授权也会掉线。</li>
+            <li>官方说明其他设备完全退出最长可能需要约 30 分钟。</li>
+            <li>完成后会标记静默状态并暂停本控制台的 Sub2API 自动重登；如该账号仍在网关调度池，建议同步取消调度。</li>
+            <li>静默结束后，直接点击「重新登录并授权」即可登回并自动解除静默状态。</li>
+          </ul>
+        </div>
+        {errorMessage && <div className="dialog-error" role="alert"><CircleAlert size={15} />{errorMessage}</div>}
+        <div className="dialog-actions">
+          <button type="button" className="cancel-button" onClick={onClose} disabled={submitting}>取消</button>
+          <button type="button" className="primary-button logout-all-confirm" onClick={onConfirm} disabled={submitting}>
+            {submitting ? <LoaderCircle className="spin" size={16} /> : <LogOut size={16} />}
+            确认退出所有设备
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1739,7 +1834,7 @@ function EmptyState({ filtered = false }) {
   );
 }
 
-function JobRow({ job, magpieRows, token, expanded, onToggleLogs, onError, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, totpSetupAvailable, totpRotationAvailable, onOpenTotpRotation, passwordAddAvailable, forceReloginAvailable, accountProxyUrl }) {
+function JobRow({ job, magpieRows, token, expanded, onToggleLogs, onError, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, totpSetupAvailable, totpRotationAvailable, onOpenTotpRotation, logoutAllAvailable, onOpenLogoutAll, passwordAddAvailable, forceReloginAvailable, accountProxyUrl }) {
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -1916,6 +2011,19 @@ function JobRow({ job, magpieRows, token, expanded, onToggleLogs, onError, selec
         {(job.lastError || job.autoRepairBlockedReason) && <div className="row-error">{extractResponseMessage(job.lastError || job.autoRepairBlockedReason)}</div>}
         {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
         <TotpRotationInlineStatus rotation={job.totpRotation} onOpen={onOpenTotpRotation} />
+        {job.logoutAll?.active && (
+          <div className="logout-all-inline-status" role="status">
+            <LogOut size={14} aria-hidden="true" />
+            <span>
+              <strong>静默中 · 已退出所有设备</strong>
+              {job.logoutAll.loggedOutAt ? `（${formatDateTime(job.logoutAll.loggedOutAt)}）` : ""}
+              ，已暂停自动重登
+            </span>
+          </div>
+        )}
+        {job.logoutAll?.lastError && (
+          <div className="row-error">退出所有设备：{extractResponseMessage(job.logoutAll.lastError)}</div>
+        )}
         {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
         {job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
         {job.currentPhone && ["working", "phone", "phone_otp"].includes(job.status) && (
@@ -2051,6 +2159,19 @@ function JobRow({ job, magpieRows, token, expanded, onToggleLogs, onError, selec
               {rotationButtonLabel(job.totpRotation)}
             </button>
           )}
+          {logoutAllAvailable && job.canLogoutAll && (
+            <button
+              type="button"
+              className="secondary-button logout-all-button"
+              onClick={onOpenLogoutAll}
+              disabled={submitting}
+              title="全新登录后调用官方接口退出所有设备，并暂停 Sub2API 自动重登"
+              aria-label={`退出所有设备：${job.email}`}
+            >
+              <LogOut size={16} aria-hidden="true" />
+              {job.logoutAll?.active ? "再次退出" : "退出所有设备"}
+            </button>
+          )}
           {passwordAddAvailable && job.canAddPassword && (
             <button type="button" className="icon-button" onClick={addPassword} disabled={submitting} title="添加密码">
               {submitting ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />}
@@ -2114,6 +2235,7 @@ function StatusBadge({ status }) {
     password: ["待密码", <KeyRound size={14} />],
     mfa_otp: ["待 2FA", <ShieldCheck size={14} />],
     totp_starting: ["准备 2FA", <LoaderCircle className="spin" size={14} />],
+    logout_all_starting: ["准备退出", <LoaderCircle className="spin" size={14} />],
     password_add_starting: ["准备密码", <LoaderCircle className="spin" size={14} />],
     totp_setup_otp: ["激活 2FA", <ShieldCheck size={14} />],
     email_otp: ["待邮箱码", <Mail size={14} />],
@@ -2297,6 +2419,7 @@ function operationLabel(type) {
     resume: "继续中断流程",
     setup_2fa: "首次设置 2FA",
     rotate_2fa: "更换已有 2FA",
+    logout_all: "退出所有设备",
     add_password: "添加密码",
     account_update: "更新账号资料",
     proxy_update: "更新代理 IP",

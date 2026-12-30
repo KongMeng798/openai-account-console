@@ -18,6 +18,7 @@ const DEFAULT_OUT = "tmp/chatgpt-protocol-session.json";
 const DEFAULT_SUB2API_OUT = "tmp/sub2api-import-oauth.json";
 const DEFAULT_TOTP_RESULT = "tmp/chatgpt-totp-setup.json";
 const DEFAULT_TOTP_ROTATE_RESULT = "tmp/chatgpt-totp-rotate.json";
+const DEFAULT_LOGOUT_ALL_RESULT = "tmp/chatgpt-logout-all.json";
 const DEFAULT_PASSWORD_ADD_RESULT = "tmp/chatgpt-password-add-result.json";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const PROFILE_MIN_AGE = 20;
@@ -408,6 +409,33 @@ async function run() {
           await saveCheckpoint("email_verified", {});
           console.log("[checkpoint] Updated verified login state after adding the password.");
         }
+      } finally {
+        rl.close();
+      }
+      return;
+    }
+    if (args.logoutAll) {
+      const resultPath = path.resolve(args.logoutAllResult || DEFAULT_LOGOUT_ALL_RESULT);
+      const rl = readline.createInterface({ input, output });
+      try {
+        const email = args.email || (await ask(rl, "Email: "));
+        if (!email) throw new Error("Email is required");
+        const client = new ProtocolClient({ verbose: args.verbose, transport });
+        console.log("[1/2] Sign in fresh before logging out all devices");
+        const web = await loginChatgptWeb(client, {
+          chatgptBase,
+          authBase,
+          email,
+          rl,
+          password: process.env.CHATGPT_LOGIN_PASSWORD || "",
+          totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+        });
+        await logoutAllChatgptDevices(client, {
+          chatgptBase,
+          email,
+          deviceId: web.deviceId,
+          resultPath,
+        });
       } finally {
         rl.close();
       }
@@ -1172,6 +1200,70 @@ async function rotateChatgptTotp(client, { chatgptBase, email, deviceId, oldSecr
   } else {
     console.log("[warn] New 2FA activated, but follow-up status check did not confirm every item.");
   }
+}
+
+async function logoutAllChatgptDevices(client, { chatgptBase, email, deviceId, resultPath }) {
+  console.log("[2/2] Request global logout across all devices");
+  const secPage = await client.follow(`${chatgptBase}/settings/security`, {
+    referer: `${chatgptBase}/`,
+  });
+  let accessToken = extractChatgptAccessToken(secPage.last?.text || "");
+  if (!accessToken) {
+    try {
+      const { data: sessionData } = await client.getJson("GET", `${chatgptBase}/api/auth/session`, {
+        referer: `${chatgptBase}/`,
+      });
+      if (typeof sessionData?.accessToken === "string" && sessionData.accessToken.length >= 20) {
+        accessToken = sessionData.accessToken;
+      }
+    } catch {}
+  }
+  if (!accessToken) {
+    throw new Error("LOGOUT_ALL_ACCESS_TOKEN_MISSING: Could not read the current ChatGPT access token");
+  }
+
+  const endpoint = `${chatgptBase}/backend-api/accounts/logout_all`;
+  let response;
+  try {
+    response = await client.request("POST", endpoint, {
+      headers: chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, "/backend-api/accounts/logout_all"),
+      origin: chatgptBase,
+      referer: `${chatgptBase}/`,
+      json: {},
+    });
+    assertOk(response, `POST ${endpoint}`);
+  } catch (error) {
+    const msg = String(error?.message || "");
+    if (/HTTP 401|recent_auth_required|reauth_required/i.test(msg)) {
+      console.log("[logout-all-reauth-required] Official side requires fresh owner re-authentication.");
+      throw new Error("LOGOUT_ALL_REAUTH_REQUIRED: Official side requires fresh owner re-authentication");
+    }
+    throw error;
+  }
+
+  let body = null;
+  const text = String(response.text || "").trim();
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  if (body && body.success === false) {
+    throw new Error(`LOGOUT_ALL_REJECTED: Official side rejected global logout (${text.slice(0, 160)})`);
+  }
+
+  await writePrivateJson(resultPath, {
+    version: 1,
+    mode: "logout_all",
+    email,
+    ok: true,
+    status: "succeeded",
+    response_status: response.status,
+    logged_out_at: new Date().toISOString(),
+  });
+  console.log("[logout-all-succeeded] Requested logout across all devices.");
 }
 
 function decodeJwtPayloadQuiet(jwt) {
@@ -2442,7 +2534,7 @@ async function removeProtocolCheckpoint(checkpointPath) {
 }
 
 function isExpiredCheckpointError(error) {
-  return /CHECKPOINT_INVALID|SESSION_SELECTION_INVALID|CODEX_AUTH_LOGIN_REQUIRED|TOTP_ACCESS_TOKEN_MISSING|invalid_state|no longer valid|session.+(?:invalid|expired)|expired.+session/i.test(
+  return /CHECKPOINT_INVALID|SESSION_SELECTION_INVALID|CODEX_AUTH_LOGIN_REQUIRED|TOTP_ACCESS_TOKEN_MISSING|LOGOUT_ALL_ACCESS_TOKEN_MISSING|invalid_state|no longer valid|session.+(?:invalid|expired)|expired.+session/i.test(
     String(error?.message || ""),
   );
 }
@@ -2485,6 +2577,9 @@ function parseArgs(argv) {
     else if (item === "--web-only") args.webOnly = true;
     else if (item === "--setup-totp") args.setupTotp = true;
     else if (item === "--rotate-totp") args.rotateTotp = true;
+    else if (item === "--logout-all") args.logoutAll = true;
+    else if (item.startsWith("--logout-all-result=")) args.logoutAllResult = item.slice("--logout-all-result=".length);
+    else if (item === "--logout-all-result") args.logoutAllResult = argv[++i];
     else if (item === "--add-password") args.addPassword = true;
     else if (item.startsWith("--password-add-result=")) args.passwordAddResult = item.slice("--password-add-result=".length);
     else if (item === "--password-add-result") args.passwordAddResult = argv[++i];
@@ -2629,6 +2724,8 @@ Options:
   --setup-totp                    Sign in and set up TOTP 2FA; skip Codex OAuth.
   --rotate-totp                   Sign in fresh, disable old TOTP, enroll and verify a new TOTP 2FA.
   --totp-result <file>            Private 2FA setup/rotate result. Default: ${DEFAULT_TOTP_RESULT}
+  --logout-all                    Sign in fresh and request logout across all ChatGPT devices.
+  --logout-all-result <file>      Private logout-all result. Default: ${DEFAULT_LOGOUT_ALL_RESULT}
   --add-password                  Sign in and add a password to a passwordless account.
   --password-add-result <file>    Private add-password result. Default: ${DEFAULT_PASSWORD_ADD_RESULT}
   --out <file>                    Output JSON path. Default: ${DEFAULT_OUT}

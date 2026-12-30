@@ -1074,6 +1074,48 @@ tbody tr:last-child td { border-bottom: 0; }
   border-left: 4px solid var(--green);
   background: var(--green-soft);
 }
+.logout-all-button {
+  min-height: 36px;
+  padding: 0 11px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: #7c2d12;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+}
+.logout-all-button:hover:not(:disabled) {
+  color: #fff;
+  background: #c2410c;
+  border-color: #c2410c;
+}
+.logout-all-inline-status {
+  margin-top: 7px;
+  padding: 6px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #fdba74;
+  border-left: 4px solid #c2410c;
+  border-radius: 5px;
+  background: #fff7ed;
+  color: #7c2d12;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.logout-all-dialog .logout-all-notes {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 5px;
+}
+.logout-all-confirm {
+  background: #c2410c;
+  border-color: #c2410c;
+}
+.logout-all-confirm:hover:not(:disabled) {
+  background: #9a3412;
+  border-color: #9a3412;
+}
 .rotation-inline-text {
   display: inline-flex;
   align-items: center;

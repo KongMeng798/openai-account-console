@@ -50,6 +50,7 @@ const JOB_META_FILENAME = "job-meta.json";
 const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
 const TOTP_SETUP_RESULT_FILENAME = "totp-setup-result.json";
 const TOTP_ROTATE_RESULT_FILENAME = "totp-rotate-result.json";
+const LOGOUT_ALL_RESULT_FILENAME = "logout-all-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 5 * 60_000, 1_000);
@@ -234,6 +235,7 @@ async function handleApi(req, res, requestUrl) {
         tlsFingerprint: true,
         totpSetup: true,
         totpRotation: true,
+        logoutAll: true,
         passwordAdd: true,
         forceRelogin: true,
       },
@@ -606,7 +608,7 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
-  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logs|download|sms-number|luban-number))?$/.exec(requestUrl.pathname);
+  const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|retry|regenerate|relogin|setup-2fa|add-password|logout-all|logs|download|sms-number|luban-number))?$/.exec(requestUrl.pathname);
   if (!match) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -669,6 +671,12 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && action === "add-password") {
     const body = await readJson(req);
     await withEmailJobLock(job.email, () => startPasswordAdd(job, body));
+    sendJson(res, 200, { job: publicJob(job) });
+    return;
+  }
+  if (req.method === "POST" && action === "logout-all") {
+    const body = await readJson(req);
+    await withEmailJobLock(job.email, () => startLogoutAll(job, body));
     sendJson(res, 200, { job: publicJob(job) });
     return;
   }
@@ -760,6 +768,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
   const checkpointPath = path.join(outputDir, LOGIN_CHECKPOINT_FILENAME);
   const totpResultPath = path.join(outputDir, TOTP_SETUP_RESULT_FILENAME);
   const totpRotateResultPath = path.join(outputDir, TOTP_ROTATE_RESULT_FILENAME);
+  const logoutAllResultPath = path.join(outputDir, LOGOUT_ALL_RESULT_FILENAME);
   const passwordAddResultPath = path.join(outputDir, PASSWORD_ADD_RESULT_FILENAME);
   await fs.mkdir(outputDir, { recursive: true });
 
@@ -778,6 +787,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     checkpointPath,
     totpResultPath,
     totpRotateResultPath,
+    logoutAllResultPath,
     passwordAddResultPath,
     logs: "",
     lastError: null,
@@ -822,6 +832,7 @@ async function startJob(email, credentials = {}, proxyUrl = null) {
     totpSetupAttempt: 0,
     totpResultLoading: false,
     totpRotation: null,
+    logoutAll: newLogoutAllState(),
     proxyRiskRetryCount: 0,
     proxyConnectionFailureCount: 0,
     proxyRiskRestarting: false,
@@ -866,18 +877,22 @@ function scheduleQueuedJobs() {
       ? "refreshing"
       : mode === "totp_setup" || mode === "totp_rotate"
         ? "totp_starting"
-        : mode === "password_add"
-          ? "password_add_starting"
-          : "starting";
+        : mode === "logout_all"
+          ? "logout_all_starting"
+          : mode === "password_add"
+            ? "password_add_starting"
+            : "starting";
     job.prompt = job.queuedStartPrompt || (mode === "refresh"
       ? "正在使用已有刷新令牌直接生成新授权"
       : mode === "totp_setup"
         ? "正在重新验证账号并准备设置 2FA"
         : mode === "totp_rotate"
           ? "正在自动登录并更换已绑定的 2FA 密钥"
-          : mode === "password_add"
-            ? "正在重新验证账号并准备添加密码"
-            : "正在建立登录会话");
+          : mode === "logout_all"
+            ? "正在登录并请求退出所有设备"
+            : mode === "password_add"
+              ? "正在重新验证账号并准备添加密码"
+              : "正在建立登录会话");
     job.queuedAt = null;
     touch(job);
     void saveJobMetadata(job).catch(() => {});
@@ -889,7 +904,7 @@ function scheduleQueuedJobs() {
 
 async function prepareAndLaunchJob(job, mode, queueRunId) {
   try {
-    if (["full", "totp_setup", "totp_rotate", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
+    if (["full", "totp_setup", "totp_rotate", "logout_all", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
     if (!isActive(job.status) || job.status === "queued" || job.queueRunId !== queueRunId) return;
     launchJob(job, { mode });
   } catch (error) {
@@ -897,6 +912,8 @@ async function prepareAndLaunchJob(job, mode, queueRunId) {
       restoreTotpSetupFailure(job, `准备 2FA 设置失败：${error.message}`);
     } else if (mode === "totp_rotate") {
       restoreTotpRotateFailure(job, `准备 2FA 更换失败：${error.message}`);
+    } else if (mode === "logout_all") {
+      restoreLogoutAllFailure(job, `准备退出所有设备失败：${error.message}`);
     } else if (mode === "password_add") {
       restorePasswordAddFailure(job, `准备添加密码失败：${error.message}`);
     } else {
@@ -957,6 +974,16 @@ function launchJob(job, options = {}) {
           job.totpRotateResultPath || path.join(path.dirname(job.outputPath), TOTP_ROTATE_RESULT_FILENAME),
           "--verbose",
         ]
+    : mode === "logout_all"
+      ? [
+          PROTOCOL_SCRIPT,
+          "--email",
+          job.email,
+          "--logout-all",
+          "--logout-all-result",
+          job.logoutAllResultPath || path.join(path.dirname(job.outputPath), LOGOUT_ALL_RESULT_FILENAME),
+          "--verbose",
+        ]
     : mode === "password_add"
       ? [
           PROTOCOL_SCRIPT,
@@ -1010,6 +1037,7 @@ function launchJob(job, options = {}) {
       if (job.runId !== runId) return;
       if (mode === "totp_setup") restoreTotpSetupFailure(job, `无法启动 2FA 设置进程：${error.message}`);
       else if (mode === "totp_rotate") restoreTotpRotateFailure(job, `无法启动 2FA 更换进程：${error.message}`);
+      else if (mode === "logout_all") restoreLogoutAllFailure(job, `无法启动退出所有设备进程：${error.message}`);
       else if (mode === "password_add") restorePasswordAddFailure(job, `无法启动添加密码进程：${error.message}`);
       else failJob(job, `无法启动登录进程：${error.message}`);
     });
@@ -1036,6 +1064,11 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     scheduleQueuedJobs();
     return;
   }
+  if (mode === "logout_all") {
+    await finishLogoutAll(job, code, signal);
+    scheduleQueuedJobs();
+    return;
+  }
   if (mode === "password_add") {
     await finishPasswordAdd(job, code, signal);
     scheduleQueuedJobs();
@@ -1047,7 +1080,12 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     return;
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
-    if (mode === "full") completeAuthorizationAutomationAttempt(job);
+    if (mode === "full") {
+      completeAuthorizationAutomationAttempt(job);
+      if (isLogoutAllCooldown(job)) {
+        job.logoutAll = newLogoutAllState();
+      }
+    }
     job.localPlan = await localPlan(job);
     job.loginCheckpointAvailable = false;
     job.status = "completed";
@@ -1082,6 +1120,8 @@ function handleChildCloseFailure(job, mode, runId, error) {
     job.runId = null;
   } else if (mode === "totp_rotate") {
     restoreTotpRotateFailure(job, message);
+  } else if (mode === "logout_all") {
+    restoreLogoutAllFailure(job, message);
   } else if (mode === "password_add") {
     restorePasswordAddFailure(job, message);
   } else {
@@ -1607,6 +1647,11 @@ function consumeOutput(job, rawText) {
       touch(job);
       return;
     }
+    if (job.runMode === "logout_all") {
+      if (job.logoutAll) job.logoutAll.lastError = "本次登录需要浏览器安全校验，未执行退出所有设备";
+      touch(job);
+      return;
+    }
     if (job.runMode === "password_add") {
       job.passwordAddError = "添加密码需要浏览器安全校验，请在官方页面处理";
       touch(job);
@@ -1647,6 +1692,16 @@ function consumeOutput(job, rawText) {
     return;
   }
 
+  if (job.runMode === "logout_all" && scan.includes("[2/2] Request global logout across all devices")) {
+    setStage(job, "working", "已登录，正在请求退出所有设备");
+  }
+  if (job.runMode === "logout_all" && scan.includes("[logout-all-reauth-required]")) {
+    if (job.logoutAll) job.logoutAll.lastError = "官方要求重新验证身份，未执行退出所有设备";
+    touch(job);
+  }
+  if (job.runMode === "logout_all" && scan.includes("[logout-all-succeeded]")) {
+    setStage(job, "finalizing", "已请求退出所有设备，正在保存静默状态");
+  }
   if (job.runMode === "totp_rotate" && scan.includes("[3/4] Disable existing TOTP factor")) {
     if (job.totpRotation) job.totpRotation.disableAttempted = true;
     setStage(job, "working", "正在停用旧 2FA 验证器");
@@ -1835,6 +1890,8 @@ function consumeOutput(job, rawText) {
       job.totpSetupError = errorMessage;
     } else if (job.runMode === "totp_rotate") {
       if (job.totpRotation) job.totpRotation.lastErrorMessage = errorMessage;
+    } else if (job.runMode === "logout_all") {
+      if (job.logoutAll) job.logoutAll.lastError = errorMessage;
     } else if (job.runMode === "password_add") {
       job.passwordAddError = errorMessage;
     } else {
@@ -1917,6 +1974,11 @@ function finishProxyRiskRetries(job, message) {
   }
   if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
     restoreTotpRotateFailure(job, message);
+    return;
+  }
+  if (job.runMode === "logout_all" || job.queuedMode === "logout_all") {
+    restoreLogoutAllFailure(job, message);
+    scheduleQueuedJobs();
     return;
   }
   if (job.runMode === "password_add" || job.queuedMode === "password_add") {
@@ -2418,6 +2480,15 @@ async function cancelJob(job) {
     job.child?.kill("SIGTERM");
     job.child = null;
     await finishTotpRotate(job, 1, "SIGTERM");
+    scheduleQueuedJobs();
+    return;
+  }
+  if (job.runMode === "logout_all" || job.queuedMode === "logout_all") {
+    stopMailPolling(job);
+    job.runId = crypto.randomUUID();
+    job.child?.kill("SIGTERM");
+    job.child = null;
+    await finishLogoutAll(job, 1, "SIGTERM");
     scheduleQueuedJobs();
     return;
   }
@@ -3001,6 +3072,9 @@ function isAutoRepairCoolingDown(job) {
 
 function getAutoRepairEligibility(job) {
   if (loginHold(job) || job.securityCheckRequired) return { eligible: false, reason: loginHold(job) || "需人工安全校验" };
+  if (isLogoutAllCooldown(job)) {
+    return { eligible: false, reason: "已主动退出所有设备，静默期内暂停自动修复/重登" };
+  }
   if (job.totpRotation && ACTIVE_ROTATION_PHASES.has(job.totpRotation.phase)) {
     return { eligible: false, reason: "该账号正在更换或核实 2FA，已暂停自动修复" };
   }
@@ -3195,11 +3269,13 @@ function publicJob(job) {
     pendingImport: pendingImport(job),
     canRetry: !loginHold(job) && ["failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status),
     canResume: job.status === "resume_available",
-    canRegenerate: !loginHold(job) && job.status === "completed" && job.resultSaved,
+    canRegenerate: !loginHold(job) && !isLogoutAllCooldown(job) && job.status === "completed" && job.resultSaved,
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
     canRotateTotp: canRotateTotp(job),
     totpRotation: publicJobTotpRotation(job),
+    canLogoutAll: canLogoutAll(job),
+    logoutAll: publicJobLogoutAll(job),
     canAddPassword: canAddPassword(job),
     restartRequired: job.restartRequired,
     proxyConfigured: Boolean(job.proxyUrl),
@@ -3226,10 +3302,12 @@ function publicSelectionJob(job) {
     canDownload: Boolean(job.resultSaved),
     pendingImport: pendingImport(job),
     canRetry: !loginHold(job) && ["failed", "canceled", "reauth_required", "resume_available", "email_required"].includes(job.status),
-    canRegenerate: !loginHold(job) && job.status === "completed" && job.resultSaved,
+    canRegenerate: !loginHold(job) && !isLogoutAllCooldown(job) && job.status === "completed" && job.resultSaved,
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
     canRotateTotp: canRotateTotp(job),
+    canLogoutAll: canLogoutAll(job),
+    logoutAll: publicJobLogoutAll(job),
     canAddPassword: canAddPassword(job),
   };
 }
@@ -3261,6 +3339,171 @@ function canRotateTotp(job) {
     || job.hasTotpCredential
     || job.totpKnownEnabled
   );
+}
+
+function newLogoutAllState() {
+  return {
+    status: "idle",
+    loggedOutAt: null,
+    lastAttemptAt: null,
+    lastError: null,
+  };
+}
+
+function restoreLogoutAllFromDisk(raw) {
+  if (!raw || typeof raw !== "object") return newLogoutAllState();
+  const status = ["idle", "running", "succeeded", "failed"].includes(raw.status) ? raw.status : "idle";
+  const loggedOutAt = typeof raw.logged_out_at === "string" && raw.logged_out_at ? raw.logged_out_at : null;
+  const lastAttemptAt = typeof raw.last_attempt_at === "string" && raw.last_attempt_at ? raw.last_attempt_at : null;
+  const lastError = typeof raw.last_error === "string" && raw.last_error ? raw.last_error.slice(0, 300) : null;
+  if (status === "running") {
+    return {
+      status: loggedOutAt ? "succeeded" : "failed",
+      loggedOutAt,
+      lastAttemptAt,
+      lastError: "上次退出所有设备因服务重启中断，请核实状态后重试",
+    };
+  }
+  return { status, loggedOutAt, lastAttemptAt, lastError };
+}
+
+function serializeLogoutAllForDisk(state) {
+  if (!state || typeof state !== "object") return null;
+  if (state.status === "idle" && !state.loggedOutAt && !state.lastAttemptAt && !state.lastError) return null;
+  return {
+    status: state.status,
+    logged_out_at: state.loggedOutAt || null,
+    last_attempt_at: state.lastAttemptAt || null,
+    last_error: state.lastError || null,
+  };
+}
+
+function isLogoutAllCooldown(job) {
+  return Boolean(job?.logoutAll?.status === "succeeded" && job?.logoutAll?.loggedOutAt);
+}
+
+function canLogoutAll(job) {
+  if (!job || job.autoRepairBlocked || job.securityCheckRequired) return false;
+  if (isOldSecretBlocked(job.totpRotation)) return false;
+  return isTerminalStatus(job.status);
+}
+
+function publicJobLogoutAll(job) {
+  const state = job?.logoutAll || newLogoutAllState();
+  return {
+    active: isLogoutAllCooldown(job),
+    status: state.status,
+    loggedOutAt: state.loggedOutAt || null,
+    lastAttemptAt: state.lastAttemptAt || null,
+    lastError: state.lastError || null,
+  };
+}
+
+async function startLogoutAll(job, body = {}) {
+  if (!canLogoutAll(job)) {
+    throw httpError(409, "当前任务状态不允许执行退出所有设备");
+  }
+  await reloadMissingJobCredentials(job);
+  if (!canLogoutAll(job)) {
+    throw httpError(409, "当前任务状态不允许执行退出所有设备");
+  }
+  if (Object.hasOwn(body, "proxyUrl")) {
+    const nextProxyUrl = normalizeProxyUrl(body.proxyUrl);
+    if (nextProxyUrl !== job.proxyUrl) {
+      await saveStoredLoginCredentials(job.email, {
+        password: job.password,
+        totpSecret: job.totpSecret,
+        proxyUrl: nextProxyUrl,
+      });
+      job.proxyUrl = nextProxyUrl;
+    }
+  }
+  job.logoutAllResultPath ||= path.join(path.dirname(job.outputPath), LOGOUT_ALL_RESULT_FILENAME);
+  await removePrivateFile(job.logoutAllResultPath);
+  const now = new Date().toISOString();
+  job.logoutAll = {
+    status: "running",
+    loggedOutAt: job.logoutAll?.loggedOutAt || null,
+    lastAttemptAt: now,
+    lastError: null,
+  };
+  job.proxyRiskRetryCount = 0;
+  job.proxyConnectionFailureCount = 0;
+  job.proxyRiskRestarting = false;
+  job.proxySessionAttemptIds.clear();
+  job.proxyAttemptParserTail = "";
+  job.parserTail = "";
+  job.lastError = null;
+  recordJobOperation(job, "logout_all", now);
+  appendJobLog(job, `\n[logout-all] 开始登录并请求退出该账号所有设备。\n`);
+  enqueueJob(job, "logout_all", "正在登录并请求退出所有设备");
+}
+
+async function finishLogoutAll(job, code, signal) {
+  const resultPath = job.logoutAllResultPath || path.join(path.dirname(job.outputPath), LOGOUT_ALL_RESULT_FILENAME);
+  const prev = job.logoutAll || newLogoutAllState();
+  let result = null;
+  try {
+    result = JSON.parse(await fs.readFile(resultPath, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      prev.lastError = `读取退出所有设备结果失败：${error.message}`;
+    }
+  }
+
+  if (result?.ok === true && result?.logged_out_at) {
+    job.logoutAll = {
+      status: "succeeded",
+      loggedOutAt: String(result.logged_out_at),
+      lastAttemptAt: prev.lastAttemptAt || String(result.logged_out_at),
+      lastError: null,
+    };
+    job.autoRepairPendingAccountIds = [];
+    job.autoRepairPendingBackend = null;
+    job.autoRepairOperation = null;
+    job.lastError = null;
+    job.prompt = "已退出所有设备（静默中），其他设备最长约 30 分钟生效";
+    appendJobLog(job, "[logout-all] 已请求退出该账号所有设备；官方说明其他设备最长约 30 分钟生效，期间已暂停 Sub2API 自动重登。\n");
+  } else {
+    const errorMessage = prev.lastError || (signal
+      ? `退出所有设备进程被 ${signal} 中断，请核实后再重试`
+      : `退出所有设备未完成（代码 ${code ?? "未知"}）`);
+    job.logoutAll = {
+      status: prev.loggedOutAt ? "succeeded" : "failed",
+      loggedOutAt: prev.loggedOutAt || null,
+      lastAttemptAt: prev.lastAttemptAt || new Date().toISOString(),
+      lastError: errorMessage,
+    };
+    job.prompt = prev.loggedOutAt ? "已保留上次退出所有设备记录，本次重试未完成" : "退出所有设备失败，请检查日志后重试";
+    appendJobLog(job, `[logout-all] 未能完成退出所有设备：${errorMessage}\n`);
+  }
+
+  job.status = job.resultSaved ? "completed" : (job.loginCheckpointAvailable ? "resume_available" : "failed");
+  job.runMode = null;
+  job.queuedMode = null;
+  job.runId = null;
+  await removePrivateFile(resultPath);
+  touch(job);
+  await saveJobMetadata(job);
+}
+
+function restoreLogoutAllFailure(job, message) {
+  const prev = job.logoutAll || newLogoutAllState();
+  job.logoutAll = {
+    status: prev.loggedOutAt ? "succeeded" : "failed",
+    loggedOutAt: prev.loggedOutAt || null,
+    lastAttemptAt: prev.lastAttemptAt || new Date().toISOString(),
+    lastError: String(message || "退出所有设备失败").slice(0, 300),
+  };
+  job.status = job.resultSaved ? "completed" : (job.loginCheckpointAvailable ? "resume_available" : "failed");
+  job.prompt = prev.loggedOutAt ? "已保留上次退出所有设备记录，本次启动失败" : "无法启动退出所有设备，请检查日志后重试";
+  job.runMode = null;
+  job.queuedMode = null;
+  job.runId = null;
+  job.child?.kill("SIGTERM");
+  job.child = null;
+  touch(job);
+  void saveJobMetadata(job).catch(() => {});
 }
 
 function publicJobTotpRotation(job) {
@@ -4155,6 +4398,7 @@ async function syncCompletedOutputs(force = false) {
       const checkpointPath = path.join(outputDir, LOGIN_CHECKPOINT_FILENAME);
       const totpResultPath = path.join(outputDir, TOTP_SETUP_RESULT_FILENAME);
       const totpRotateResultPath = path.join(outputDir, TOTP_ROTATE_RESULT_FILENAME);
+      const logoutAllResultPath = path.join(outputDir, LOGOUT_ALL_RESULT_FILENAME);
       const passwordAddResultPath = path.join(outputDir, PASSWORD_ADD_RESULT_FILENAME);
       let metadata = {};
       try {
@@ -4209,6 +4453,7 @@ async function syncCompletedOutputs(force = false) {
           checkpointPath,
           totpResultPath,
           totpRotateResultPath,
+          logoutAllResultPath,
           passwordAddResultPath,
           logs: restoredOperation.log,
           lastError: restoredOperation.lastError,
@@ -4237,6 +4482,7 @@ async function syncCompletedOutputs(force = false) {
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
           totpRotation: restoredRotation,
+          logoutAll: restoreLogoutAllFromDisk(metadata.logout_all),
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           totpSetupError: restoredOperation.totpSetupError,
@@ -4306,6 +4552,7 @@ async function syncCompletedOutputs(force = false) {
           checkpointPath,
           totpResultPath,
           totpRotateResultPath,
+          logoutAllResultPath,
           passwordAddResultPath,
           logs: totpRecovery.recovered
             ? "[restore] 已从中断的 2FA 设置流程恢复并安全保存密钥。\n"
@@ -4342,6 +4589,7 @@ async function syncCompletedOutputs(force = false) {
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
           totpRotation: restoredRotation,
+          logoutAll: restoreLogoutAllFromDisk(metadata.logout_all),
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           totpSetupError: totpRecovery.error || null,
@@ -4417,6 +4665,7 @@ async function syncCompletedOutputs(force = false) {
           checkpointPath,
           totpResultPath,
           totpRotateResultPath,
+          logoutAllResultPath,
           passwordAddResultPath,
           logs: storedCredentialsMissing && restartable
             ? `[restore] 系统安全凭据存储中无法恢复${missingStoredCredentials.join("、")}，已停止自动启动。\n`
@@ -4456,6 +4705,7 @@ async function syncCompletedOutputs(force = false) {
           fallbackInProgress: false,
           ...restoredTotpSetupState(metadata, storedCredentials),
           totpRotation: restoredRotation,
+          logoutAll: restoreLogoutAllFromDisk(metadata.logout_all),
           ...restoredProxyRiskState(metadata),
           ...restoredAutoRepairState(metadata),
           passwordAddError: metadata.password_add_error || null,
@@ -5291,6 +5541,9 @@ async function updateJobCredentials(job, credentials, options = {}) {
   if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
     throw httpError(409, "该账号正在自动更换 2FA，请等待完成后再更新账号资料");
   }
+  if (job.runMode === "logout_all" || job.queuedMode === "logout_all") {
+    throw httpError(409, "该账号正在退出所有设备，请等待完成后再更新账号资料");
+  }
   if (isOldSecretBlocked(job.totpRotation)) {
     throw httpError(409, `${job.email}：${rotationBlockMessage(job.totpRotation)}`);
   }
@@ -5338,6 +5591,9 @@ async function updateJobCredentials(job, credentials, options = {}) {
 async function updateJobProxy(job, proxyUrl) {
   if (job.runMode === "totp_rotate" || job.queuedMode === "totp_rotate") {
     throw httpError(409, "该账号正在自动更换 2FA，请等待完成后再更新代理");
+  }
+  if (job.runMode === "logout_all" || job.queuedMode === "logout_all") {
+    throw httpError(409, "该账号正在退出所有设备，请等待完成后再更新代理");
   }
   if (isOldSecretBlocked(job.totpRotation)) {
     throw httpError(409, `${job.email}：${rotationBlockMessage(job.totpRotation)}`);
@@ -5405,6 +5661,7 @@ async function saveJobMetadata(job) {
         has_totp_key: Boolean(job.totpSecret || job.hasTotpCredential),
         totp_known_enabled: Boolean(job.totpKnownEnabled || job.totpSecret || job.hasTotpCredential),
         totp_rotation: serializeRotationForDisk(job.totpRotation),
+        logout_all: serializeLogoutAllForDisk(job.logoutAll),
         password_add_error: job.passwordAddError || null,
         password_added_at: job.passwordAddedAt || null,
         login_checkpoint_available: Boolean(job.loginCheckpointAvailable),
